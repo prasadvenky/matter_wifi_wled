@@ -90,7 +90,8 @@ void loop() {
   if (now - lastWledUpdate >= WLED_UPDATE_INTERVAL_MS) {
     lastWledUpdate = now;
 
-    uint8_t count = configStore.getLightCount();
+    uint8_t count = matterGetLightCount();
+    const LightConfig* lights = matterGetLights();
     if (count > 0) {
       // Build array of current states from Matter
       LightState states[MAX_LIGHTS];
@@ -119,7 +120,13 @@ void loop() {
       }
 
       // Update WLED devices
-      wledOutput.update(&configStore.getLight(0), states, count);
+      wledOutput.update(lights, states, count);
+
+      // Notice what others changed (WLED app, buttons, power cuts) and tell
+      // Matter, so that voice assistants and phone apps show the real state
+      LightState actual;
+      int idx = wledOutput.readChangedLight(lights, count, actual);
+      if (idx >= 0) matterReportState(idx, actual);
     }
   }
 }

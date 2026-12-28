@@ -1,5 +1,15 @@
 # Matter WiFi WLED Bridge
 
+> **This is a modified copy** of [netmindz/matter_wifi_wled](https://github.com/netmindz/matter_wifi_wled), the original project by netmindz. What is different here:
+>
+> - **Pairing:** the QR code is valid, and the web page shows whether pairing is open, closed or done.
+> - **Lamp IDs:** a light keeps its Matter ID when the list is reordered or other lights are removed, so apps do not control the wrong one.
+> - **Changes made in WLED** (app, button, preset, power cut) reach Matter within a few seconds.
+> - **Effects** keep running when a light is switched or dimmed. Lights split into segments change as a whole.
+> - **Stability:** searching for devices no longer crashes a classic ESP32, a refused WiFi login is retried, and lights stay as they are when the bridge restarts.
+>
+> Tested on a classic ESP32 with 4 MB flash, one lamp with WLED 16.1.0, and Apple Home. The ESP32-S3 version builds, but has not been run on a board with these changes. Alexa and Google Home have not been tested.
+
 ESP32 firmware that bridges [Matter](https://csa-iot.org/all-solutions/matter/) smart home protocol to [WLED](https://kno.wled.ge/) LED controllers over WiFi. Uses a **Matter Bridge architecture** so each WLED device appears as an independently named light in Apple Home, Google Home, and Amazon Alexa.
 
 ```
@@ -20,7 +30,7 @@ Apple Home / Google Home / Alexa
 - **Matter-compatible** — works with Apple Home, Google Home, and Alexa
 - **Bridge architecture** — each WLED device gets its own name in smart home apps
 - **Stable endpoint IDs** — MAC-based persistence keeps devices stable across reboots
-- **Up to 16 WLED lights** — each exposed as an independent bridged endpoint
+- **Up to 14 WLED lights** — each exposed as an independent bridged endpoint
 - **Full color control** — hue/saturation, CIE XY, and color temperature (mireds)
 - **mDNS auto-discovery** — finds WLED devices on your network automatically
 - **Web configuration UI** — captive portal for WiFi setup, device management, live updates via SSE
@@ -35,21 +45,22 @@ Apple Home / Google Home / Alexa
 | `esp32s3` (default) | ESP32-S3-DevKitC-1 | 8MB | Tested, recommended |
 | `esp32s3_16mb` | ESP32-S3-DevKitC-1-N16R8 | 16MB | Tested |
 | `esp32` | ESP32 DevKit | 8MB | Experimental |
+| `esp32_4mb` | ESP32 DevKit | 4MB | Tested, updates over USB only |
 
-All targets require **8MB flash** minimum (the firmware is ~2MB, and 8MB allows OTA with two 3MB app partitions). Classic ESP32 builds and links successfully but is considered experimental — IRAM is at ~82% utilisation. ESP32-C3/C6 may work but have not been tested.
+All targets except `esp32_4mb` require **8MB flash** minimum (the firmware is ~2MB, and 8MB allows OTA with two 3MB app partitions). Classic ESP32 builds and links successfully but is considered experimental — IRAM is at ~82% utilisation. ESP32-C3/C6 may work but have not been tested.
 
 ## Quick Start
 
 ### Browser Install (Easiest)
 
-Visit the [web installer](https://netmindz.github.io/matter_wifi_wled/) in Chrome or Edge to flash directly from your browser via USB.
+The [web installer](https://netmindz.github.io/matter_wifi_wled/) of the original project flashes an ESP32 from Chrome or Edge via USB. It installs the original firmware, without the changes listed above. To get those, build from source.
 
 ### Build from Source
 
 **Prerequisites:** [PlatformIO](https://platformio.org/) (CLI or IDE)
 
 ```bash
-git clone https://github.com/netmindz/matter_wifi_wled.git
+git clone https://github.com/prasadvenky/matter_wifi_wled.git
 cd matter_wifi_wled
 pio run -e esp32s3        # ESP32-S3 with 8MB flash (default)
 # or: pio run -e esp32    # Classic ESP32 with 8MB flash
@@ -73,6 +84,10 @@ The device uses WiFi-only on-network commissioning. After connecting to your WiF
 - **Apple Home** — Add Accessory > scan QR code or enter manual code
 - **Alexa** — Devices > Add Device > Other > Matter > enter pairing code
 
+Pairing is open for 15 minutes after a start, as long as nothing is paired yet. The web page shows whether it is open. To use a second platform as well, turn on pairing mode for the bridge in the first one and use the code it shows.
+
+The bridge is not certified, so apps can warn about an uncertified accessory while pairing.
+
 Default pairing code: `34970112332` (test credentials — change before production)
 
 ## Architecture
@@ -91,9 +106,44 @@ Endpoint 3  — Bridged Node + Extended Color Light (WLED device 2)
 
 Each bridged node carries a `bridged_device_basic_information` cluster (0x0039) with per-endpoint `node_label`, `product_name`, and `unique_id` attributes. This is what allows controllers like Google Home to display each WLED device with its own name instead of a single "WLED Bridge".
 
+### How Commands Reach WLED
+
+Only what changed is sent to a WLED device:
+
+| Command | Sent to WLED | Running effect |
+|---------|--------------|----------------|
+| On / off / brightness | `on`, `bri` | Keeps running |
+| Color or white temperature | `seg` with color and effect 0 | Replaced by solid color |
+
+After a restart the bridge reads each device's current state and reports it to Matter, so lights keep doing what they were doing.
+
+### How WLED Changes Reach Matter
+
+The bridge reads each device about every 3 seconds (up to 8 seconds with 16 lights) and reports changes made elsewhere: in the WLED app, by a button or preset, or after a power cut. A device that does not answer is retried after 5 seconds, then less often, up to once a minute.
+
+- Power, brightness and color follow the device. A device that is split into segments is treated as one light: a color command sets all of them, and the first one is shown in Matter.
+- Matter has no effects. While an effect runs, controllers show the device's main color.
+- A command given before a change has been noticed can be ignored, because Matter skips commands for a state it thinks the light already has.
+
+**Light types**
+
+| Type | LEDs | White temperature |
+|------|------|-------------------|
+| `RGB` | No white LEDs | Mixed from RGB |
+| `RGBW` | One white channel | Mixed from RGB and white |
+| `RGBCCT` | Warm and cool white channels | White LEDs only, using WLED's `cct` (2000–6535 K) |
+
+For `RGBW` and `RGBCCT`, set "Auto-calculate W channel from RGB" to **None** in WLED's LED settings, so that WLED uses the white value the bridge sends.
+
 ### Endpoint ID Persistence
 
-Endpoint IDs are deterministic and stable across reboots. When a WLED device is first added, the Matter stack auto-assigns an endpoint ID via `bridged_node::create()`. The bridge saves a mapping of WLED MAC address to endpoint ID in the `mtwled_epmap` NVS namespace. On subsequent boots, `bridged_node::resume()` re-creates each endpoint at its saved ID, so Matter controllers recognise it as the same device. This prevents devices from appearing as "new" after a reboot or configuration change.
+Controllers only know a light by its endpoint ID, so every light keeps its ID forever: after a restart, when the list is reordered, and when other lights are added or removed. The ID of a removed light is not given to another one, and a light that is added again gets its old ID back.
+
+The bridge stores the IDs in the `mtwled_epmap` NVS namespace, by the device's MAC address. Lights that were added by hand have no MAC address and are stored by host and port, so they get a new ID when their address changes.
+
+At most 14 lights are available in Matter: esp_matter is configured for 16 endpoints, and the root node and the aggregator use two of them.
+
+Changes to the light list take effect at the next restart. Until then the bridge keeps working with the previous list, and the web page shows that a restart is needed.
 
 ### Source Files
 

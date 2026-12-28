@@ -35,6 +35,13 @@ static DNSServer dnsServer;
 static bool apMode = false;
 static bool serverStarted = false;
 
+// How long to try the stored WiFi network before opening the setup network,
+// how often to repeat a refused login, and how long to keep an unused setup
+// network open before trying the stored WiFi network again
+static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 40000;
+static const unsigned long WIFI_RETRY_INTERVAL_MS = 5000;
+static const unsigned long AP_RETRY_INTERVAL_MS = 120000;
+
 // WiFi credentials stored in NVS
 static String wifiSSID;
 static String wifiPass;
@@ -190,10 +197,19 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!-- Matter pairing info -->
 <div class="card" id="pairingCard" style="display:none">
   <h3 style="color:#00d4ff;margin-bottom:12px">Matter Pairing</h3>
-  <p style="font-size:0.9em;color:#aaa;margin-bottom:8px">Use this code to add the device in Apple Home, Google Home, or Alexa:</p>
-  <div class="pairing-info">
-    <div>Manual code: <span class="code" id="pairingCode">...</span></div>
-    <div class="qr-link" id="qrLink"></div>
+  <div id="pairingOpen">
+    <p style="font-size:0.9em;color:#aaa;margin-bottom:8px">Use this code to add the device in Apple Home, Google Home, or Alexa. Pairing stays open for 15 minutes after a restart.</p>
+    <div class="pairing-info">
+      <div>Manual code: <span class="code" id="pairingCode">...</span></div>
+      <div class="qr-link" id="qrLink"></div>
+    </div>
+  </div>
+  <div id="pairingClosed" style="display:none">
+    <p style="font-size:0.9em;color:#aaa;margin-bottom:8px">Pairing is closed. Restart the device to open it for 15 minutes. Your lamps stay as they are.</p>
+    <button class="btn btn-sm" style="background:#0f3460" onclick="restartDevice()">Restart Device</button>
+  </div>
+  <div id="pairingDone" style="display:none">
+    <p style="font-size:0.9em;color:#aaa">Paired. To use a second app as well, turn on pairing mode for this bridge in the app you already use. That app then shows a new code for the second one.</p>
   </div>
 </div>
 
@@ -218,6 +234,10 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
     <h3 style="color:#00d4ff">Lights</h3>
     <button class="btn btn-primary btn-sm" onclick="showAddLight()">+ Add Light</button>
+  </div>
+  <div id="restartNotice" style="display:none;background:#8b5e00;border-radius:8px;padding:12px;margin-bottom:12px">
+    Changes are saved. They take effect after a restart, which leaves your lamps as they are.
+    <button class="btn btn-sm" style="background:#0f3460;margin-left:8px" onclick="restartDevice()">Restart Device</button>
   </div>
   <div id="lightList">
     <div class="empty-state" id="loadingState">Loading configuration...</div>
@@ -299,6 +319,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <select id="lightType">
           <option value="RGB">RGB</option>
           <option value="RGBW">RGBW</option>
+          <option value="RGBCCT">RGBCCT (warm + cool white)</option>
         </select>
       </div>
       <div class="form-group">
@@ -341,11 +362,15 @@ function applyStatus(s) {
   document.getElementById('matterStatus').textContent = s.matter || 'Unknown';
   isApMode = s.apMode || false;
   document.getElementById('wifiSetup').style.display = isApMode ? 'block' : 'none';
+  document.getElementById('restartNotice').style.display = s.restartNeeded ? 'block' : 'none';
 
   // Show pairing info when Matter is running
   const pairingCard = document.getElementById('pairingCard');
   if (s.pairingCode) {
     pairingCard.style.display = 'block';
+    document.getElementById('pairingOpen').style.display = s.pairing === 'open' ? 'block' : 'none';
+    document.getElementById('pairingClosed').style.display = s.pairing === 'closed' ? 'block' : 'none';
+    document.getElementById('pairingDone').style.display = s.pairing === 'paired' ? 'block' : 'none';
     document.getElementById('pairingCode').textContent = s.pairingCode;
     if (s.qrPayload) {
       const qrUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=' + encodeURIComponent(s.qrPayload);
@@ -417,7 +442,7 @@ function renderLights() {
   }
 
   list.innerHTML = config.lights.map((l, i) => {
-    const tagClass = l.type === 'RGBW' ? 'tag-rgbw' : 'tag-rgb';
+    const tagClass = l.type === 'RGB' ? 'tag-rgb' : 'tag-rgbw';
     return `<div class="card light">
       <div class="light-preview" id="preview-${i}"></div>
       <div class="light-info">
@@ -489,9 +514,10 @@ async function discoverWled() {
     } else {
       results.innerHTML = devices.map((d, i) => {
         const preferHost = d.hostname || d.host;
-        return `<div class="wled-device" onclick="selectWledDevice(this, '${escAttr(preferHost)}', ${d.port}, '${escAttr(d.name)}', ${d.isRGBW ? 'true' : 'false'}, '${escAttr(d.mac || '')}')">
+        const type = d.isCCT ? 'RGBCCT' : (d.isRGBW ? 'RGBW' : 'RGB');
+        return `<div class="wled-device" onclick="selectWledDevice(this, '${escAttr(preferHost)}', ${d.port}, '${escAttr(d.name)}', '${type}', '${escAttr(d.mac || '')}')">
           <div class="dev-name">${escHtml(d.name)}</div>
-          <div class="dev-detail">${escHtml(d.hostname || '')}${d.hostname ? ' (' + escHtml(d.host) + ')' : escHtml(d.host)}:${d.port} | ${d.ledCount} LEDs | ${d.isRGBW ? 'RGBW' : 'RGB'} | v${escHtml(d.version)}</div>
+          <div class="dev-detail">${escHtml(d.hostname || '')}${d.hostname ? ' (' + escHtml(d.host) + ')' : escHtml(d.host)}:${d.port} | ${d.ledCount} LEDs | ${type} | v${escHtml(d.version)}</div>
         </div>`;
       }).join('');
     }
@@ -507,12 +533,12 @@ function escAttr(s) {
   return s.replace(/'/g, "\\'").replace(/"/g, '&quot;');
 }
 
-function selectWledDevice(el, host, port, name, isRGBW, mac) {
+function selectWledDevice(el, host, port, name, type, mac) {
   document.querySelectorAll('.wled-device').forEach(d => d.classList.remove('selected'));
   el.classList.add('selected');
   document.getElementById('wledHost').value = host;
   document.getElementById('wledPort').value = port;
-  document.getElementById('lightType').value = isRGBW ? 'RGBW' : 'RGB';
+  document.getElementById('lightType').value = type;
   selectedMac = mac || '';
   const nameField = document.getElementById('lightName');
   if (nameField.value.match(/^Light \d+$/)) {
@@ -890,6 +916,24 @@ static esp_err_t handleRoot(httpd_req_t *req) {
   return httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
 }
 
+// The page shows the edited list. Lights that were added since the last start
+// have no state and no endpoint yet.
+static const LightState& configuredLightState(uint8_t index) {
+  static const LightState unknown = {};
+  int active = matterFindLight(configStore.getLight(index));
+  return (active >= 0) ? matterGetLightState(active) : unknown;
+}
+
+static uint16_t configuredEndpointId(uint8_t index) {
+  int active = matterFindLight(configStore.getLight(index));
+  return (active >= 0) ? matterGetEndpointId(active) : 0;
+}
+
+static const char* pairingState() {
+  if (matterIsCommissioned()) return "paired";
+  return matterPairingOpen() ? "open" : "closed";
+}
+
 // GET /api/status
 static esp_err_t handleStatus(httpd_req_t *req) {
   JsonDocument doc;
@@ -908,12 +952,14 @@ static esp_err_t handleStatus(httpd_req_t *req) {
   }
 
   doc["lightCount"] = configStore.getLightCount();
+  doc["restartNeeded"] = matterRestartNeeded();
 
   // Include pairing info if Matter is set up
   if (matterIsStarted()) {
     char code[13];
     matterGetPairingCode(code, sizeof(code));
     doc["pairingCode"] = code;
+    doc["pairing"] = pairingState();
 
     char qr[28];
     matterGetQRPayload(qr, sizeof(qr));
@@ -931,11 +977,11 @@ static esp_err_t handleLightState(httpd_req_t *req) {
   JsonArray arr = doc["lights"].to<JsonArray>();
   uint8_t count = configStore.getLightCount();
   for (uint8_t i = 0; i < count; i++) {
-    const LightState& st = matterGetLightState(i);
+    const LightState& st = configuredLightState(i);
     JsonObject obj = arr.add<JsonObject>();
     obj["on"] = st.powerOn;
     obj["bri"] = st.brightness;
-    obj["epId"] = matterGetEndpointId(i);
+    obj["epId"] = configuredEndpointId(i);
     float briScale = st.powerOn ? (static_cast<float>(st.brightness) / 254.0f) : 0.0f;
     obj["r"] = static_cast<uint8_t>(st.red * briScale);
     obj["g"] = static_cast<uint8_t>(st.green * briScale);
@@ -965,6 +1011,7 @@ static esp_err_t handleWledDiscover(httpd_req_t *req) {
     obj["mac"] = dev.mac;
     obj["ledCount"] = dev.ledCount;
     obj["isRGBW"] = dev.isRGBW;
+    obj["isCCT"] = dev.isCCT;
     obj["version"] = dev.version;
   }
 
@@ -1276,7 +1323,9 @@ struct StatusSnapshot {
   bool     apMode;
   bool     matterStarted;
   bool     matterCommissioned;
+  bool     pairingOpen;
   uint8_t  lightCount;
+  bool     restartNeeded;
 };
 
 // Compact light state snapshot for change detection (avoids full JSON compare)
@@ -1314,11 +1363,13 @@ static String buildStatusJson() {
   }
 
   doc["lightCount"] = configStore.getLightCount();
+  doc["restartNeeded"] = matterRestartNeeded();
 
   if (matterIsStarted()) {
     char code[13];
     matterGetPairingCode(code, sizeof(code));
     doc["pairingCode"] = code;
+    doc["pairing"] = pairingState();
 
     char qr[28];
     matterGetQRPayload(qr, sizeof(qr));
@@ -1336,11 +1387,11 @@ static String buildLightStateJson() {
   JsonArray arr = doc["lights"].to<JsonArray>();
   uint8_t count = configStore.getLightCount();
   for (uint8_t i = 0; i < count; i++) {
-    const LightState& st = matterGetLightState(i);
+    const LightState& st = configuredLightState(i);
     JsonObject obj = arr.add<JsonObject>();
     obj["on"] = st.powerOn;
     obj["bri"] = st.brightness;
-    obj["epId"] = matterGetEndpointId(i);
+    obj["epId"] = configuredEndpointId(i);
     float briScale = st.powerOn ? (static_cast<float>(st.brightness) / 254.0f) : 0.0f;
     obj["r"] = static_cast<uint8_t>(st.red * briScale);
     obj["g"] = static_cast<uint8_t>(st.green * briScale);
@@ -1361,7 +1412,9 @@ static StatusSnapshot takeStatusSnapshot() {
   s.apMode             = apMode;
   s.matterStarted      = matterIsStarted();
   s.matterCommissioned = matterIsCommissioned();
+  s.pairingOpen        = matterPairingOpen();
   s.lightCount         = configStore.getLightCount();
+  s.restartNeeded      = matterRestartNeeded();
   return s;
 }
 
@@ -1370,12 +1423,14 @@ static bool statusChanged(const StatusSnapshot& a, const StatusSnapshot& b) {
       || a.apMode != b.apMode
       || a.matterStarted != b.matterStarted
       || a.matterCommissioned != b.matterCommissioned
-      || a.lightCount != b.lightCount;
+      || a.pairingOpen != b.pairingOpen
+      || a.lightCount != b.lightCount
+      || a.restartNeeded != b.restartNeeded;
 }
 
 static void takeLightSnapshot(LightSnapshot* out, uint8_t count) {
   for (uint8_t i = 0; i < count; i++) {
-    const LightState& st = matterGetLightState(i);
+    const LightState& st = configuredLightState(i);
     float briScale = st.powerOn ? (static_cast<float>(st.brightness) / 254.0f) : 0.0f;
     out[i].powerOn    = st.powerOn;
     out[i].brightness = st.brightness;
@@ -1738,10 +1793,17 @@ void webSetup() {
     WiFi.mode(WIFI_STA);
     WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
 
-    // Wait for connection (non-blocking, with timeout)
+    // Wait for connection. A router can refuse a login even though the password
+    // is right (seen with WPA3), and the WiFi library does not try again then.
     unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+    unsigned long lastTry = start;
+    while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_CONNECT_TIMEOUT_MS) {
       delay(500);
+      if (WiFi.status() == WL_CONNECT_FAILED && millis() - lastTry >= WIFI_RETRY_INTERVAL_MS) {
+        ESP_LOGW("Web", "WiFi login refused, trying again");
+        lastTry = millis();
+        WiFi.reconnect();
+      }
     }
 
     if (WiFi.status() == WL_CONNECTED) {
@@ -1813,6 +1875,17 @@ void webSetup() {
 void webLoop() {
   if (apMode) {
     dnsServer.processNextRequest();
+
+    // After a power cut the router can take longer to start than we do. Don't
+    // stay in setup mode forever, unless someone is using it.
+    static unsigned long apIdleSince = millis();
+    if (WiFi.softAPgetStationNum() > 0) {
+      apIdleSince = millis();
+    } else if (wifiSSID.length() > 0 && millis() - apIdleSince >= AP_RETRY_INTERVAL_MS) {
+      ESP_LOGW("Web", "Nobody uses the setup network, restarting to try WiFi again");
+      delay(100);
+      ESP.restart();
+    }
   }
 
   // The ESP-IDF HTTP server runs in its own task, so no handleClient() needed.

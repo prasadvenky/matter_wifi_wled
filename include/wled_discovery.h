@@ -20,6 +20,7 @@ struct WledDeviceInfo {
   char mac[18];        // MAC address (from /json/info)
   uint16_t ledCount;   // Number of LEDs
   bool isRGBW;         // Has white channel
+  bool isCCT;          // Has separate warm and cool white channels
   char version[16];    // WLED firmware version
 };
 

@@ -23,6 +23,7 @@
 
 #include <esp_matter.h>
 #include <esp_matter_core.h>
+#include <app/server/Server.h>
 #include <nvs.h>
 #include <nvs_flash.h>
 #include <esp_system.h>
@@ -45,6 +46,7 @@ static constexpr uint32_t MATTER_AT_CURRENT_X      = 0x0003;
 static constexpr uint32_t MATTER_AT_CURRENT_Y      = 0x0004;
 static constexpr uint32_t MATTER_AT_COLOR_TEMP     = 0x0007;
 static constexpr uint32_t MATTER_AT_COLOR_MODE     = 0x0008;
+static constexpr uint32_t MATTER_AT_ENHANCED_COLOR_MODE = 0x4001;
 
 // ── Color mode values (Matter spec §3.2.7.10) ──────────────────────────────
 static constexpr uint8_t MATTER_CM_HS   = 0; // Hue/Saturation
@@ -66,57 +68,151 @@ struct EndpointInfo {
 };
 static EndpointInfo endpoints[MAX_LIGHTS] = {};
 
-// ── MAC-to-endpoint-ID registry ─────────────────────────────────────────────
-// We persist a mapping of WLED device MAC → Matter endpoint ID in a dedicated
-// NVS namespace ("mtwled_epmap").  On first boot for a given MAC, we use
-// esp_matter::endpoint::bridged_node::create() which auto-assigns an ID, then
-// save it.  On subsequent boots, we use bridged_node::resume() with the saved
-// ID so that Matter controllers recognise the device as the same one.
+// ── Lights in use ───────────────────────────────────────────────────────────
+// The list of lights can be edited in the web UI at any time, but Matter only
+// takes it over at the next start. Until then everything keeps working with the
+// list we started with, so that no command ends up at the wrong light.
+static LightConfig activeLights[MAX_LIGHTS] = {};
+static uint8_t activeLightCount = 0;
+
+uint8_t matterGetLightCount() {
+  return activeLightCount;
+}
+
+const LightConfig* matterGetLights() {
+  return activeLights;
+}
+
+int matterFindLight(const LightConfig& cfg) {
+  for (uint8_t i = 0; i < activeLightCount; i++) {
+    const LightConfig& a = activeLights[i];
+    bool same = (cfg.mac[0] != '\0' && a.mac[0] != '\0')
+                    ? strcmp(cfg.mac, a.mac) == 0
+                    : strcmp(cfg.wledHost, a.wledHost) == 0 && cfg.wledPort == a.wledPort;
+    if (same) return i;
+  }
+  return -1;
+}
+
+// ── Endpoint ID registry ────────────────────────────────────────────────────
+// Controllers such as Alexa only know a light by its endpoint ID. Each light
+// therefore keeps its ID forever, also when the list is reordered, and the ID of
+// a removed light is never given to another one. A light that comes back gets
+// its old ID again. Only a Matter reset, which unpairs everything, clears this.
 //
-// NVS key format: MAC with colons stripped, e.g. "AABBCCDDEEFF" (12 chars).
-// NVS value: uint16_t endpoint ID.
+// Stored in the NVS namespace "mtwled_epmap", value = uint16_t endpoint ID.
+// Key = MAC address without colons, e.g. "aabbccddeeff". Lights that were added
+// by hand have no MAC address and use a hash of host and port: "h1234abcd".
 
 static const char *EP_MAP_NS = "mtwled_epmap";
+static constexpr size_t EP_KEY_LEN = 16;
 
-// Look up a previously-assigned endpoint ID for a MAC address.
-// Returns the endpoint ID, or 0 if not found.
-static uint16_t epMapLoad(const char *mac) {
-  if (!mac || mac[0] == '\0') return 0;
-
-  // Build NVS key: strip colons from MAC
-  char key[13] = {};
+static bool epMapMacKey(const LightConfig &cfg, char key[EP_KEY_LEN]) {
   int k = 0;
-  for (int i = 0; mac[i] != '\0' && k < 12; i++) {
-    if (mac[i] != ':') key[k++] = mac[i];
+  for (int i = 0; cfg.mac[i] != '\0' && k < 12; i++) {
+    if (cfg.mac[i] != ':') key[k++] = cfg.mac[i];
   }
   key[k] = '\0';
-  if (k == 0) return 0;
+  return k > 0;
+}
 
+static void epMapHostKey(const LightConfig &cfg, char key[EP_KEY_LEN]) {
+  uint32_t hash = 2166136261u;  // FNV-1a
+  for (const char *c = cfg.wledHost; *c; c++) {
+    hash = (hash ^ static_cast<uint8_t>(*c)) * 16777619u;
+  }
+  hash = (hash ^ (cfg.wledPort & 0xFF)) * 16777619u;
+  hash = (hash ^ (cfg.wledPort >> 8)) * 16777619u;
+  snprintf(key, EP_KEY_LEN, "h%08lx", static_cast<unsigned long>(hash));
+}
+
+// Returns the stored endpoint ID, or 0 if there is none
+static uint16_t epMapLoad(const char *key) {
   nvs_handle_t h;
   if (nvs_open(EP_MAP_NS, NVS_READONLY, &h) != ESP_OK) return 0;
   uint16_t epId = 0;
-  nvs_get_u16(h, key, &epId);
+  if (nvs_get_u16(h, key, &epId) != ESP_OK) epId = 0;
   nvs_close(h);
   return epId;
 }
 
-// Save an endpoint ID for a MAC address.
-static void epMapSave(const char *mac, uint16_t epId) {
-  if (!mac || mac[0] == '\0') return;
-
-  char key[13] = {};
-  int k = 0;
-  for (int i = 0; mac[i] != '\0' && k < 12; i++) {
-    if (mac[i] != ':') key[k++] = mac[i];
-  }
-  key[k] = '\0';
-  if (k == 0) return;
-
+// Stores an endpoint ID, or forgets the key if epId is 0
+static void epMapSave(const char *key, uint16_t epId) {
   nvs_handle_t h;
-  if (nvs_open(EP_MAP_NS, NVS_READWRITE, &h) != ESP_OK) return;
-  nvs_set_u16(h, key, epId);
+  if (nvs_open(EP_MAP_NS, NVS_READWRITE, &h) != ESP_OK) {
+    ESP_LOGE("Matter", "Cannot save endpoint ID %u", epId);
+    return;
+  }
+  esp_err_t err = (epId != 0) ? nvs_set_u16(h, key, epId) : nvs_erase_key(h, key);
+  if (err != ESP_OK) ESP_LOGE("Matter", "Cannot save endpoint ID %u (0x%x)", epId, err);
   nvs_commit(h);
   nvs_close(h);
+}
+
+// Highest endpoint ID ever given to a light, including removed ones
+static uint16_t epMapHighest() {
+  uint16_t highest = 0;
+  nvs_iterator_t it = nullptr;
+  esp_err_t err = nvs_entry_find(NVS_DEFAULT_PART_NAME, EP_MAP_NS, NVS_TYPE_U16, &it);
+  while (err == ESP_OK) {
+    nvs_entry_info_t info;
+    nvs_entry_info(it, &info);
+    highest = max(highest, epMapLoad(info.key));
+    err = nvs_entry_next(&it);
+  }
+  nvs_release_iterator(it);
+  return highest;
+}
+
+// Look up or assign the endpoint ID of every light. Returns the first free ID.
+static uint16_t assignEndpointIds(uint16_t ids[MAX_LIGHTS], uint16_t firstId) {
+  uint16_t nextId = max(static_cast<uint16_t>(epMapHighest() + 1), firstId);
+
+  for (uint8_t i = 0; i < activeLightCount; i++) {
+    char macKey[EP_KEY_LEN], hostKey[EP_KEY_LEN];
+    bool hasMac = epMapMacKey(activeLights[i], macKey);
+    epMapHostKey(activeLights[i], hostKey);
+    const char *key = hasMac ? macKey : hostKey;
+
+    ids[i] = epMapLoad(key);
+    if (ids[i] == 0 && hasMac) {
+      // Was this light added by hand before, when its MAC was not known yet?
+      ids[i] = epMapLoad(hostKey);
+      if (ids[i] != 0) {
+        epMapSave(macKey, ids[i]);
+        epMapSave(hostKey, 0);
+      }
+    }
+
+    bool duplicate = false;  // the same device is in the list twice
+    for (uint8_t j = 0; j < i; j++) duplicate |= (ids[i] != 0 && ids[j] == ids[i]);
+
+    if (duplicate) {
+      ids[i] = nextId++;  // not stored, the first one keeps the entry
+    } else if (ids[i] < firstId) {
+      ids[i] = nextId++;
+      epMapSave(key, ids[i]);
+      ESP_LOGI("Matter", "New light '%s' gets endpoint ID %u", activeLights[i].name, ids[i]);
+    }
+  }
+  return nextId;
+}
+
+// esp_matter only lets us choose an ID below its counter of used IDs. It loads
+// that counter from flash when Matter starts, which is after we need it, and has
+// no function to set it. (Adding the lights after the start is no option: Matter
+// then reserves no room for group memberships.) So set the counter directly.
+// This is the layout of _node_t in esp_matter_core.cpp; the check makes sure
+// that it still matches, should the pinned esp_matter version ever change.
+static bool allowEndpointIdsBelow(uint16_t nextId, uint16_t lastCreatedId) {
+  struct NodeLayout {
+    void    *endpointList;
+    uint16_t minUnusedEndpointId;
+  };
+  NodeLayout *layout = reinterpret_cast<NodeLayout *>(mNode);
+  if (layout->minUnusedEndpointId != lastCreatedId + 1) return false;
+  layout->minUnusedEndpointId = max(nextId, layout->minUnusedEndpointId);
+  return true;
 }
 
 // Light states (written by Matter callbacks, read by main loop for WLED output)
@@ -128,6 +224,7 @@ struct PendingState {
   volatile bool    on;
   volatile bool    briDirty;
   volatile uint8_t bri;
+  volatile uint32_t minAt;     // millis() when bri was last set to the minimum
   volatile bool    hsDirty;
   volatile uint8_t hue;
   volatile uint8_t sat;
@@ -137,11 +234,25 @@ struct PendingState {
   volatile bool    ctDirty;
   volatile uint16_t ct;
   volatile uint8_t colorMode;
+  volatile bool    modeDirty;  // color mode just changed, see COLOR_MODE_SETTLE_MS
+  volatile uint32_t modeAt;    // millis() of that change
 };
 static PendingState pendingStates[MAX_LIGHTS] = {};
 
-// Syncing flag — suppresses re-entrant callbacks during WLED→Matter sync
+// Syncing flag — suppresses re-entrant callbacks during WLED→Matter sync.
+// Only set while we hold the Matter lock, so commands are never missed.
 static bool mSyncing = false;
+
+// When a command switches the color mode, Matter reports the new mode first and
+// the new color about 100 ms later. Wait for it, instead of briefly showing the
+// color that was last used in that mode.
+static constexpr uint32_t COLOR_MODE_SETTLE_MS = 300;
+
+// When a light is turned on, Matter first sets the minimum level and restores
+// the real one up to 200 ms later. When it is turned off, the minimum comes just
+// before. Wait a moment to see which it is, instead of making the lamp flash dim.
+static constexpr uint8_t  LEVEL_MIN = 1;
+static constexpr uint32_t LEVEL_SETTLE_MS = 300;
 
 // ── Commissioning configuration ─────────────────────────────────────────────
 #ifndef MATTER_DEFAULT_PASSCODE
@@ -159,7 +270,7 @@ static volatile bool mFactoryResetPending = false;
 
 // ── Helpers: endpoint ID to light index ─────────────────────────────────────
 static int endpointIdToIndex(uint16_t endpointId) {
-  uint8_t count = configStore.getLightCount();
+  uint8_t count = activeLightCount;
   for (uint8_t i = 0; i < count; i++) {
     if (endpoints[i].endpointId == endpointId) return i;
   }
@@ -168,8 +279,7 @@ static int endpointIdToIndex(uint16_t endpointId) {
 
 // ── RGB-to-RGBW decomposition ───────────────────────────────────────────────
 static void decomposeRGBW(int idx, uint8_t &r, uint8_t &g, uint8_t &b, uint8_t &w) {
-  if (idx >= 0 && idx < configStore.getLightCount() &&
-      configStore.getLight(idx).type == LIGHT_TYPE_RGBW) {
+  if (idx >= 0 && idx < activeLightCount && lightHasWhite(activeLights[idx].type)) {
     w = min(r, min(g, b));
     r -= w;
     g -= w;
@@ -206,9 +316,17 @@ static void hsvToRGB(uint8_t matterHue, uint8_t matterSat,
 }
 
 // ── Color temperature (mirek) to RGB conversion ─────────────────────────────
+static constexpr uint16_t MIREK_MIN = 153;   // 6536K (cool daylight)
+static constexpr uint16_t MIREK_MAX = 500;   // 2000K (warm candle)
+
+static uint16_t clampMirek(uint16_t mirek) {
+  if (mirek < MIREK_MIN) return MIREK_MIN;
+  if (mirek > MIREK_MAX) return MIREK_MAX;
+  return mirek;
+}
+
 static void mirekToRGB(uint16_t mirek, uint8_t &r, uint8_t &g, uint8_t &b) {
-  if (mirek < 153) mirek = 153;   // 6536K (cool daylight)
-  if (mirek > 500) mirek = 500;   // 2000K (warm candle)
+  mirek = clampMirek(mirek);
 
   float kelvin = 1000000.0f / static_cast<float>(mirek);
   float temp = kelvin / 100.0f;
@@ -256,6 +374,10 @@ static void mirekToRGB(uint16_t mirek, uint8_t &r, uint8_t &g, uint8_t &b) {
     r = g = b = 255;  // Fallback: white
   }
 }
+
+// Matter sends x and y as a fraction of 65536 (Matter Application Cluster Spec,
+// Color Control, CurrentX and CurrentY)
+static constexpr float ZCL_XY_SCALE = 65536.0f;
 
 // ── CIE 1931 XY <-> RGB conversions ────────────────────────────────────────
 
@@ -324,8 +446,8 @@ static void mapToSRGBGamut(float &x, float &y) {
 
 static void xyToRGB(uint16_t zclX, uint16_t zclY,
                     uint8_t &r, uint8_t &g, uint8_t &b) {
-  float x = static_cast<float>(zclX) / 65279.0f;
-  float y = static_cast<float>(zclY) / 65279.0f;
+  float x = static_cast<float>(zclX) / ZCL_XY_SCALE;
+  float y = static_cast<float>(zclY) / ZCL_XY_SCALE;
   if (y < 0.001f) y = 0.001f;
 
   // Map out-of-gamut xy into sRGB triangle (controllers may use wider gamuts)
@@ -382,14 +504,14 @@ static void rgbToXY(uint8_t r, uint8_t g, uint8_t b,
   float sum = X + Y + Z;
   if (sum < 0.0001f) {
     // Black — use D65 white point
-    zclX = static_cast<uint16_t>(D65_X * 65279.0f + 0.5f);
-    zclY = static_cast<uint16_t>(D65_Y * 65279.0f + 0.5f);
+    zclX = static_cast<uint16_t>(D65_X * ZCL_XY_SCALE + 0.5f);
+    zclY = static_cast<uint16_t>(D65_Y * ZCL_XY_SCALE + 0.5f);
     return;
   }
   float cx = X / sum;
   float cy = Y / sum;
-  zclX = static_cast<uint16_t>(cx * 65279.0f + 0.5f);
-  zclY = static_cast<uint16_t>(cy * 65279.0f + 0.5f);
+  zclX = static_cast<uint16_t>(cx * ZCL_XY_SCALE + 0.5f);
+  zclY = static_cast<uint16_t>(cy * ZCL_XY_SCALE + 0.5f);
 }
 
 // ── RGB to Matter hue/saturation ────────────────────────────────────────────
@@ -434,6 +556,7 @@ static esp_err_t _attrCb(esp_matter::attribute::callback_type_t type,
     pendingStates[idx].on      = val->val.b;
     pendingStates[idx].onDirty = true;
   } else if (cluster_id == MATTER_CL_LEVEL_CTRL && attribute_id == MATTER_AT_CURRENT_LEVEL) {
+    if (val->val.u8 <= LEVEL_MIN) pendingStates[idx].minAt = millis();
     pendingStates[idx].bri      = val->val.u8;
     pendingStates[idx].briDirty = true;
   } else if (cluster_id == MATTER_CL_COLOR_CTRL) {
@@ -459,7 +582,15 @@ static esp_err_t _attrCb(esp_matter::attribute::callback_type_t type,
         pendingStates[idx].ctDirty = true;
         break;
       case MATTER_AT_COLOR_MODE:
+        // Matter stays silent about values that did not change. Going from blue
+        // back to the previous white only reports the new mode, so apply the
+        // values we already have for that mode.
         pendingStates[idx].colorMode = val->val.u8;
+        pendingStates[idx].modeAt    = millis();
+        pendingStates[idx].modeDirty = true;
+        if (val->val.u8 == MATTER_CM_TEMP)    pendingStates[idx].ctDirty = true;
+        else if (val->val.u8 == MATTER_CM_XY) pendingStates[idx].xyDirty = true;
+        else                                  pendingStates[idx].hsDirty = true;
         break;
     }
   }
@@ -485,22 +616,63 @@ static void _eventCb(const ChipDeviceEvent *event, intptr_t arg)
 // Apply pending Matter state to light states (called from Arduino loop context)
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Read and clear a flag. Cleared only if seen, so that a flag set by the Matter
+// task in the meantime is never lost.
+static bool takeFlag(volatile bool &flag) {
+  if (!flag) return false;
+  flag = false;
+  return true;
+}
+
+// Work out a light's color from the Matter color attributes
+static void applyColor(uint8_t i) {
+  const PendingState &p = pendingStates[i];
+  LightState &light = lightStates[i];
+  uint8_t r, g, b, w;
+  uint16_t zclX, zclY;
+
+  light.kelvin = 0;
+  light.effect = false;  // a color command ends a running effect
+
+  if (p.colorMode == MATTER_CM_TEMP) {
+    mirekToRGB(p.ct, r, g, b);
+    rgbToXY(r, g, b, zclX, zclY);
+    if (activeLights[i].type == LIGHT_TYPE_RGBCCT) {
+      // Real warm/cool white LEDs: use only those, and let WLED mix them
+      r = g = b = 0;
+      w = 255;
+      light.kelvin = 1000000UL / clampMirek(p.ct);
+    } else {
+      decomposeRGBW(i, r, g, b, w);
+    }
+  } else if (p.colorMode == MATTER_CM_XY) {
+    zclX = p.colorX;
+    zclY = p.colorY;
+    xyToRGB(zclX, zclY, r, g, b);
+    decomposeRGBW(i, r, g, b, w);
+  } else {
+    hsvToRGB(p.hue, p.sat, r, g, b);
+    rgbToXY(r, g, b, zclX, zclY);
+    decomposeRGBW(i, r, g, b, w);
+  }
+
+  light.red = r;
+  light.green = g;
+  light.blue = b;
+  light.white = w;
+  light.colorX = static_cast<float>(zclX) / ZCL_XY_SCALE;
+  light.colorY = static_cast<float>(zclY) / ZCL_XY_SCALE;
+}
+
 static void applyPending() {
-  uint8_t count = configStore.getLightCount();
+  uint8_t count = activeLightCount;
 
   for (uint8_t i = 0; i < count; i++) {
     PendingState &p = pendingStates[i];
 
-    bool anyChange = p.onDirty || p.briDirty || p.hsDirty || p.xyDirty || p.ctDirty;
-    if (!anyChange) continue;
-
-    // Snapshot and clear flags
-    bool applyOn  = p.onDirty;  p.onDirty  = false;
-    bool applyBri = p.briDirty; p.briDirty = false;
-    bool applyHS  = p.hsDirty;  p.hsDirty  = false;
-    bool applyXY  = p.xyDirty;  p.xyDirty  = false;
-    bool applyCT  = p.ctDirty;  p.ctDirty  = false;
-
+    bool settling = p.on && p.bri <= LEVEL_MIN && millis() - p.minAt < LEVEL_SETTLE_MS;
+    bool applyOn  = !settling && takeFlag(p.onDirty);
+    bool applyBri = !settling && takeFlag(p.briDirty);
     if (applyOn || applyBri) {
       bool on = p.on;
       uint8_t level = p.bri;
@@ -513,106 +685,62 @@ static void applyPending() {
       }
     }
 
-    if (applyCT && p.colorMode == MATTER_CM_TEMP) {
-      uint8_t r, g, b, w;
-      mirekToRGB(p.ct, r, g, b);
-      decomposeRGBW(i, r, g, b, w);
-      lightStates[i].red = r;
-      lightStates[i].green = g;
-      lightStates[i].blue = b;
-      lightStates[i].white = w;
-      uint16_t zclX, zclY;
-      rgbToXY(r, g, b, zclX, zclY);
-      lightStates[i].colorX = static_cast<float>(zclX) / 65279.0f;
-      lightStates[i].colorY = static_cast<float>(zclY) / 65279.0f;
-    } else if (applyXY && p.colorMode == MATTER_CM_XY) {
-      uint8_t r, g, b, w;
-      xyToRGB(p.colorX, p.colorY, r, g, b);
-      decomposeRGBW(i, r, g, b, w);
-      lightStates[i].red = r;
-      lightStates[i].green = g;
-      lightStates[i].blue = b;
-      lightStates[i].white = w;
-      lightStates[i].colorX = static_cast<float>(p.colorX) / 65279.0f;
-      lightStates[i].colorY = static_cast<float>(p.colorY) / 65279.0f;
-    } else if (applyHS && p.colorMode != MATTER_CM_TEMP) {
-      uint8_t r, g, b, w;
-      hsvToRGB(p.hue, p.sat, r, g, b);
-      decomposeRGBW(i, r, g, b, w);
-      lightStates[i].red = r;
-      lightStates[i].green = g;
-      lightStates[i].blue = b;
-      lightStates[i].white = w;
-      uint16_t zclX, zclY;
-      rgbToXY(r, g, b, zclX, zclY);
-      lightStates[i].colorX = static_cast<float>(zclX) / 65279.0f;
-      lightStates[i].colorY = static_cast<float>(zclY) / 65279.0f;
+    if (p.modeDirty) {
+      if (millis() - p.modeAt < COLOR_MODE_SETTLE_MS) continue;
+      p.modeDirty = false;
+    }
+    bool applyHS = takeFlag(p.hsDirty);
+    bool applyXY = takeFlag(p.xyDirty);
+    bool applyCT = takeFlag(p.ctDirty);
+    uint8_t mode = p.colorMode;
+    if ((applyCT && mode == MATTER_CM_TEMP) || (applyXY && mode == MATTER_CM_XY) ||
+        (applyHS && mode == MATTER_CM_HS)) {
+      applyColor(i);
     }
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Push WLED state changes (from web UI or external) back to Matter
-// ─────────────────────────────────────────────────────────────────────────────
+// Start from the values that Matter restored from flash. They are only reported
+// when they change, so commands would otherwise build on wrong values.
+static void loadAttributes() {
+  // The Matter task is already running at this point
+  esp_matter::lock::status_t lockStatus = esp_matter::lock::chip_stack_lock(portMAX_DELAY);
 
-static byte prevCol[MAX_LIGHTS][4] = {};
-static byte prevBri[MAX_LIGHTS] = {};
-static bool prevOn[MAX_LIGHTS] = {};
+  auto read = [](uint16_t epId, uint32_t clusterId, uint32_t attributeId,
+                 esp_matter_attr_val_t &val) {
+    esp_matter::attribute_t *attr = esp_matter::attribute::get(epId, clusterId, attributeId);
+    return attr && esp_matter::attribute::get_val(attr, &val) == ESP_OK;
+  };
 
-static void syncToMatter() {
-  uint8_t count = configStore.getLightCount();
-  mSyncing = true;
-
+  uint8_t count = activeLightCount;
   for (uint8_t i = 0; i < count; i++) {
-    bool curOn = lightStates[i].powerOn;
-    uint8_t curBri = lightStates[i].brightness;
-    uint8_t curR = lightStates[i].red;
-    uint8_t curG = lightStates[i].green;
-    uint8_t curB = lightStates[i].blue;
-
-    if (curOn == prevOn[i] && curBri == prevBri[i] &&
-        curR == prevCol[i][0] && curG == prevCol[i][1] &&
-        curB == prevCol[i][2])
-      continue;
-
-    prevOn[i] = curOn;
-    prevBri[i] = curBri;
-    prevCol[i][0] = curR;
-    prevCol[i][1] = curG;
-    prevCol[i][2] = curB;
-
     uint16_t epId = endpoints[i].endpointId;
-    esp_matter_attr_val_t val;
+    PendingState &p = pendingStates[i];
+    // Changes seen so far come from Matter's own startup, not from a command
+    p.onDirty = false;
+    p.briDirty = false;
+    p.hsDirty = false;
+    p.xyDirty = false;
+    p.ctDirty = false;
+    p.modeDirty = false;
 
-    // On/Off
-    val = esp_matter_bool(curOn);
-    esp_matter::attribute::update(epId, MATTER_CL_ON_OFF,
-                                  MATTER_AT_ON_OFF, &val);
+    esp_matter_attr_val_t val = {};
+    if (read(epId, MATTER_CL_ON_OFF, MATTER_AT_ON_OFF, val)) p.on = val.val.b;
+    if (read(epId, MATTER_CL_LEVEL_CTRL, MATTER_AT_CURRENT_LEVEL, val) &&
+        val.val.u8 >= 1 && val.val.u8 <= 254) p.bri = val.val.u8;
+    if (read(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_COLOR_MODE, val))  p.colorMode = val.val.u8;
+    if (read(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_CURRENT_HUE, val)) p.hue = val.val.u8;
+    if (read(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_CURRENT_SAT, val)) p.sat = val.val.u8;
+    if (read(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_COLOR_TEMP, val))  p.ct = val.val.u16;
+    if (read(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_CURRENT_X, val))   p.colorX = val.val.u16;
+    if (read(epId, MATTER_CL_COLOR_CTRL, MATTER_AT_CURRENT_Y, val))   p.colorY = val.val.u16;
 
-    // Level — only update when on.  The Matter Level Control cluster has a
-    // minimum value of 1; pushing 0 causes error 0x87 (CONSTRAINT_ERROR).
-    // When the light is off, the on_off attribute already reflects the state
-    // and current_level retains its last-known brightness (per Matter spec).
-    if (curOn && curBri > 0) {
-      val = esp_matter_nullable_uint8(curBri);
-      esp_matter::attribute::update(epId, MATTER_CL_LEVEL_CTRL,
-                                    MATTER_AT_CURRENT_LEVEL, &val);
-    }
-
-    // Color — convert RGB to Matter hue/saturation
-    uint8_t matterHue, matterSat;
-    rgbToMatterHS(curR, curG, curB, matterHue, matterSat);
-
-    val = esp_matter_nullable_uint8(matterHue);
-    esp_matter::attribute::update(epId, MATTER_CL_COLOR_CTRL,
-                                  MATTER_AT_CURRENT_HUE, &val);
-
-    val = esp_matter_nullable_uint8(matterSat);
-    esp_matter::attribute::update(epId, MATTER_CL_COLOR_CTRL,
-                                  MATTER_AT_CURRENT_SAT, &val);
+    lightStates[i].powerOn = p.on;
+    lightStates[i].brightness = p.bri;
+    applyColor(i);
   }
 
-  mSyncing = false;
+  if (lockStatus == esp_matter::lock::SUCCESS) esp_matter::lock::chip_stack_unlock();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -622,32 +750,33 @@ static void syncToMatter() {
 static void buildQRPayload(char *out, size_t outLen) {
   static const char kBase38[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-.";
 
-  const uint16_t vendor_id   = 0xFFF1;
-  const uint16_t product_id  = 0x8000;
-  const uint8_t  flow        = 0;
-  const uint16_t rendezvous  = 4; // OnNetwork
+  // Field order and sizes: Matter Core Specification, 5.1.3 "QR Code".
+  uint8_t buf[11] = {};
+  int bit = 0;
+  auto put = [&](uint32_t value, int bits) {
+    for (int i = 0; i < bits; i++, bit++) {
+      if ((value >> i) & 1) buf[bit / 8] |= 1 << (bit % 8);
+    }
+  };
+  put(0, 3);                // version
+  put(0xFFF1, 16);          // vendor ID
+  put(0x8000, 16);          // product ID
+  put(0, 2);                // standard commissioning flow
+  put(4, 8);                // can be found on the network (not over Bluetooth)
+  put(mDiscriminator, 12);
+  put(mPasscode, 27);       // the last 4 bits are padding
 
-  uint8_t buf[12] = {};
-  uint64_t lo = 0, hi = 0;
-  lo |= ((uint64_t)(vendor_id)  & 0xFFFF) << 3;
-  lo |= ((uint64_t)(product_id) & 0xFFFF) << 19;
-  lo |= ((uint64_t)(flow)       & 0x3)    << 35;
-  lo |= ((uint64_t)(rendezvous) & 0xFFF)  << 37;
-  lo |= ((uint64_t)(mDiscriminator & 0xFFF)) << 49;
-  lo |= ((uint64_t)(mPasscode & 0x7)) << 61;
-  hi  = (uint64_t)(mPasscode >> 3) & 0xFFFFFF;
-  for (int i = 0; i < 8; i++) buf[i] = (lo >> (8*i)) & 0xFF;
-  for (int i = 0; i < 3; i++) buf[8+i] = (hi >> (8*i)) & 0xFF;
-
+  // Base38: 3 bytes become 5 characters, the last 2 bytes become 4
   char encoded[20] = {};
   int pos = 0;
-  for (int i = 0; i < 9; i += 3) {
-    uint32_t val = buf[i] | ((uint32_t)buf[i+1] << 8) | ((uint32_t)buf[i+2] << 16);
-    for (int j = 0; j < 5; j++) { encoded[pos++] = kBase38[val % 38]; val /= 38; }
+  for (int i = 0; i < 11; i += 3) {
+    uint32_t val = buf[i] | (static_cast<uint32_t>(buf[i + 1]) << 8);
+    if (i < 9) val |= static_cast<uint32_t>(buf[i + 2]) << 16;
+    for (int j = 0; j < (i < 9 ? 5 : 4); j++) {
+      encoded[pos++] = kBase38[val % 38];
+      val /= 38;
+    }
   }
-  uint32_t val = buf[9] | ((uint32_t)buf[10] << 8);
-  for (int j = 0; j < 3; j++) { encoded[pos++] = kBase38[val % 38]; val /= 38; }
-  encoded[pos] = '\0';
 
   snprintf(out, outLen, "MT:%s", encoded);
 }
@@ -726,7 +855,9 @@ static void doMatterFactoryReset() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 void matterSetup() {
-  uint8_t count = configStore.getLightCount();
+  activeLightCount = configStore.getLightCount();
+  for (uint8_t i = 0; i < activeLightCount; i++) activeLights[i] = configStore.getLight(i);
+  uint8_t count = activeLightCount;
 
   // If no lights configured, suppress Matter entirely.
   if (count == 0) {
@@ -761,8 +892,14 @@ void matterSetup() {
     lightStates[i].colorX = D65_X;
     lightStates[i].colorY = D65_Y;
     lightStates[i].transitioning = false;
+    lightStates[i].kelvin = 0;
+    lightStates[i].effect = false;
 
     memset(&pendingStates[i], 0, sizeof(PendingState));
+    // Matter only reports attributes that change, so start from the same
+    // values as the endpoint. Otherwise a first "dim" would turn the light off.
+    pendingStates[i].on  = lightStates[i].powerOn;
+    pendingStates[i].bri = lightStates[i].brightness;
   }
 
   // Create Matter node — set the node_label so controllers (Google Home, etc.)
@@ -788,63 +925,44 @@ void matterSetup() {
   uint16_t aggId = esp_matter::endpoint::get_id(mAggregator);
   ESP_LOGI("Matter", "Aggregator endpoint created (id=%d)", aggId);
 
+  uint16_t endpointIds[MAX_LIGHTS] = {};
+  uint16_t nextId = assignEndpointIds(endpointIds, aggId + 1);
+  if (!allowEndpointIdsBelow(nextId, aggId)) {
+    ESP_LOGE("Matter", "esp_matter has changed: lights may get other endpoint IDs");
+  }
+
   // 2. For each configured light, create a Bridged Node endpoint (device type
   //    0x0013) with an Extended Color Light composited on top.  Each bridged
   //    node carries its own bridged_device_basic_information cluster with a
   //    unique node_label — this is what gives each device its own name in
   //    Google Home, Apple Home, and Alexa.
   //
-  //    If the WLED device has a known MAC with a previously-assigned endpoint
-  //    ID, we use resume() to re-create at the same ID.  Otherwise we use
-  //    create() and save the newly-assigned ID for next time.
+  //    resume() creates an endpoint with an ID of our choice, create() takes
+  //    the next free one.
   for (uint8_t i = 0; i < count; i++) {
-    const LightConfig &cfg = configStore.getLight(i);
+    const LightConfig &cfg = activeLights[i];
 
-    // 2a. Create or resume the bridged_node endpoint
+    // create() checks this limit, resume() does not. The root node and the
+    // aggregator count too.
+    if (esp_matter::endpoint::get_count(mNode) >= CONFIG_ESP_MATTER_MAX_DYNAMIC_ENDPOINT_COUNT) {
+      ESP_LOGE("Matter", "Too many lights, '%s' is not available in Matter", cfg.name);
+      continue;
+    }
+
+    // 2a. Create the bridged_node endpoint with the light's own ID
     esp_matter::endpoint::bridged_node::config_t bridgedCfg;
     bridgedCfg.bridged_device_basic_information.reachable = true;
 
-    esp_matter::endpoint_t *ep = nullptr;
-    uint16_t savedEpId = epMapLoad(cfg.mac);
-
-    if (savedEpId != 0) {
-      // Known device — resume at the same endpoint ID
-      ep = esp_matter::endpoint::bridged_node::resume(
-          mNode, &bridgedCfg,
-          esp_matter::ENDPOINT_FLAG_BRIDGE,
-          savedEpId, nullptr);
-      if (ep) {
-        ESP_LOGI("Matter", "Resumed endpoint %d for MAC %s ('%s')",
-                 savedEpId, cfg.mac, cfg.name);
-      } else {
-        // resume() can fail if min_unused_endpoint_id was reset (e.g. after
-        // a Matter factory reset).  Fall through to create() below.
-        ESP_LOGW("Matter", "resume() failed for MAC %s ep=%d, falling back to create()",
-                 cfg.mac, savedEpId);
-      }
-    }
-
+    esp_matter::endpoint_t *ep = esp_matter::endpoint::bridged_node::resume(
+        mNode, &bridgedCfg, esp_matter::ENDPOINT_FLAG_BRIDGE, endpointIds[i], nullptr);
     if (!ep) {
-      // New device (or resume failed) — create with auto-assigned ID
+      ESP_LOGE("Matter", "Cannot use endpoint ID %u for '%s'", endpointIds[i], cfg.name);
       ep = esp_matter::endpoint::bridged_node::create(
-          mNode, &bridgedCfg,
-          esp_matter::ENDPOINT_FLAG_BRIDGE,
-          nullptr);
-      if (!ep) {
-        ESP_LOGE("Matter", "Bridged node %d creation failed", i);
-        continue;
-      }
-
-      // Save the newly-assigned endpoint ID keyed by MAC (if MAC is known)
-      uint16_t newEpId = esp_matter::endpoint::get_id(ep);
-      if (cfg.mac[0] != '\0') {
-        epMapSave(cfg.mac, newEpId);
-        ESP_LOGI("Matter", "Created endpoint %d for MAC %s ('%s') — saved to registry",
-                 newEpId, cfg.mac, cfg.name);
-      } else {
-        ESP_LOGW("Matter", "Created endpoint %d for '%s' — no MAC, cannot persist ID",
-                 newEpId, cfg.name);
-      }
+          mNode, &bridgedCfg, esp_matter::ENDPOINT_FLAG_BRIDGE, nullptr);
+    }
+    if (!ep) {
+      ESP_LOGE("Matter", "Bridged node %d creation failed", i);
+      continue;
     }
 
     // 2b. Set the aggregator as parent so the parts_list is populated correctly
@@ -858,6 +976,12 @@ void matterSetup() {
     lightCfg.color_control.enhanced_color_mode = MATTER_CM_HS;
     lightCfg.color_control.hue_saturation.current_hue        = 0;
     lightCfg.color_control.hue_saturation.current_saturation = 0;
+    // Advertise the white range we really support. Clear the start-up white:
+    // its default makes Matter switch every light to 4000 K after a restart.
+    lightCfg.color_control.color_temperature.color_temp_physical_min_mireds        = MIREK_MIN;
+    lightCfg.color_control.color_temperature.color_temp_physical_max_mireds        = MIREK_MAX;
+    lightCfg.color_control.color_temperature.couple_color_temp_to_level_min_mireds = MIREK_MIN;
+    lightCfg.color_control.color_temperature.startup_color_temperature_mireds      = nullable<uint16_t>();
 
     esp_err_t err = esp_matter::endpoint::extended_color_light::add(ep, &lightCfg);
     if (err != ESP_OK) {
@@ -875,8 +999,8 @@ void matterSetup() {
       esp_matter::cluster::color_control::feature::hue_saturation::add(cc, &hsCfg);
 
       esp_matter::cluster::color_control::feature::xy::config_t xyCfg;
-      xyCfg.current_x = static_cast<uint16_t>(D65_X * 65279.0f + 0.5f);
-      xyCfg.current_y = static_cast<uint16_t>(D65_Y * 65279.0f + 0.5f);
+      xyCfg.current_x = static_cast<uint16_t>(D65_X * ZCL_XY_SCALE + 0.5f);
+      xyCfg.current_y = static_cast<uint16_t>(D65_Y * ZCL_XY_SCALE + 0.5f);
       esp_matter::cluster::color_control::feature::xy::add(cc, &xyCfg);
     }
 
@@ -899,12 +1023,14 @@ void matterSetup() {
 
       // unique_id — must be unique per bridged device for controller dedup.
       //             Use MAC address if available (stable across reboots and
-      //             index changes), otherwise fall back to "wled-<index>-<name>".
+      //             index changes), otherwise its registry key.
       char uid[33] = {};
       if (cfg.mac[0] != '\0') {
         snprintf(uid, sizeof(uid), "wled-%s", cfg.mac);
       } else {
-        snprintf(uid, sizeof(uid), "wled-%d-%.24s", i, cfg.name);
+        char key[EP_KEY_LEN];
+        epMapHostKey(cfg, key);
+        snprintf(uid, sizeof(uid), "wled-%s", key);
       }
       esp_matter::cluster::bridged_device_basic_information::attribute::create_unique_id(
           bdbi, uid, strlen(uid));
@@ -933,6 +1059,7 @@ void matterStart() {
     return;
   }
 
+  loadAttributes();
   mStarted = true;
   ESP_LOGI("Matter", "Stack started");
   ESP_LOGI("Matter", "Passcode: %lu  Discriminator: %u",
@@ -957,7 +1084,6 @@ void matterLoop() {
   }
 
   applyPending();
-  syncToMatter();
 }
 
 bool matterIsStarted() {
@@ -965,10 +1091,14 @@ bool matterIsStarted() {
 }
 
 bool matterIsCommissioned() {
-  // TODO: query Matter fabric state once commissioned
-  // For now, return true if started (commissioning state would need
-  // checking the fabric table)
-  return mStarted;
+  return mStarted && chip::Server::GetInstance().GetFabricTable().FabricCount() > 0;
+}
+
+bool matterPairingOpen() {
+  // Once paired, a controller can open the window for a second one, but that
+  // uses a code of its own and not ours.
+  return mStarted && !matterIsCommissioned() &&
+         chip::Server::GetInstance().GetCommissioningWindowManager().IsCommissioningWindowOpen();
 }
 
 const LightState& matterGetLightState(uint8_t index) {
@@ -979,13 +1109,89 @@ const LightState& matterGetLightState(uint8_t index) {
 
 void matterReportState(uint8_t index, const LightState& state) {
   if (index >= MAX_LIGHTS) return;
+  if (!mStarted) {
+    lightStates[index] = state;
+    return;
+  }
+
+  // Holding the lock keeps new commands out until Matter and our own copy of
+  // its values agree again
+  esp_matter::lock::status_t lockStatus = esp_matter::lock::chip_stack_lock(portMAX_DELAY);
+  mSyncing = true;
+
+  uint16_t epId = endpoints[index].endpointId;
+  PendingState &p = pendingStates[index];
+  const LightState prev = lightStates[index];
   lightStates[index] = state;
-  // syncToMatter() in the next loop iteration will push to Matter
+
+  auto write = [epId](uint32_t clusterId, uint32_t attributeId, esp_matter_attr_val_t val) {
+    if (epId != 0) esp_matter::attribute::update(epId, clusterId, attributeId, &val);
+  };
+
+  // A command that came in since the light was read is newer, so it wins
+  if (!p.onDirty) {
+    p.on = state.powerOn;
+    write(MATTER_CL_ON_OFF, MATTER_AT_ON_OFF, esp_matter_bool(state.powerOn));
+  }
+  // The Matter level has a minimum of 1; 0 causes error 0x87 (CONSTRAINT_ERROR)
+  if (!p.briDirty && state.brightness > 0) {
+    p.bri = state.brightness;
+    write(MATTER_CL_LEVEL_CTRL, MATTER_AT_CURRENT_LEVEL,
+          esp_matter_nullable_uint8(state.brightness));
+  }
+
+  bool colorChanged = state.red != prev.red || state.green != prev.green ||
+                      state.blue != prev.blue || state.white != prev.white ||
+                      state.kelvin != prev.kelvin || state.effect != prev.effect;
+  if (!colorChanged) {
+    // Leave the Matter color alone: converting it back and forth loses precision
+    lightStates[index].colorX = prev.colorX;
+    lightStates[index].colorY = prev.colorY;
+  } else {
+    // The white LEDs are part of the color we see
+    uint8_t r = min(255, state.red + state.white);
+    uint8_t g = min(255, state.green + state.white);
+    uint8_t b = min(255, state.blue + state.white);
+    if (state.kelvin > 0) mirekToRGB(1000000UL / state.kelvin, r, g, b);
+    uint16_t zclX, zclY;
+    rgbToXY(r, g, b, zclX, zclY);
+    lightStates[index].colorX = static_cast<float>(zclX) / ZCL_XY_SCALE;
+    lightStates[index].colorY = static_cast<float>(zclY) / ZCL_XY_SCALE;
+
+    if (!p.modeDirty && !p.hsDirty && !p.xyDirty && !p.ctDirty) {
+      if (state.kelvin > 0 && !state.effect) {
+        p.colorMode = MATTER_CM_TEMP;
+        p.ct = clampMirek((1000000UL + state.kelvin / 2) / state.kelvin);
+        write(MATTER_CL_COLOR_CTRL, MATTER_AT_COLOR_TEMP, esp_matter_uint16(p.ct));
+      } else {
+        uint8_t hue, sat;
+        rgbToMatterHS(r, g, b, hue, sat);
+        // Matter has no effects, and ignores a command for the color it already
+        // has. Report a color that is off by an invisible step, so that asking
+        // for the same color again does stop the effect.
+        if (state.effect) sat = (sat > 0) ? sat - 1 : 1;
+        p.colorMode = MATTER_CM_HS;
+        p.hue = hue;
+        p.sat = sat;
+        write(MATTER_CL_COLOR_CTRL, MATTER_AT_CURRENT_HUE, esp_matter_nullable_uint8(hue));
+        write(MATTER_CL_COLOR_CTRL, MATTER_AT_CURRENT_SAT, esp_matter_nullable_uint8(sat));
+      }
+      write(MATTER_CL_COLOR_CTRL, MATTER_AT_COLOR_MODE, esp_matter_enum8(p.colorMode));
+      write(MATTER_CL_COLOR_CTRL, MATTER_AT_ENHANCED_COLOR_MODE, esp_matter_enum8(p.colorMode));
+    }
+  }
+
+  mSyncing = false;
+  if (lockStatus == esp_matter::lock::SUCCESS) esp_matter::lock::chip_stack_unlock();
 }
 
 void matterReconfigure() {
   reconfigPending = true;
   ESP_LOGW("Matter", "Light config changed. Restart required for Matter to pick up changes.");
+}
+
+bool matterRestartNeeded() {
+  return reconfigPending;
 }
 
 uint16_t matterGetEndpointId(uint8_t index) {

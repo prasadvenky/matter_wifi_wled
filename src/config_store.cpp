@@ -6,6 +6,20 @@
 
 ConfigStore configStore;
 
+const char* lightTypeName(LightType type) {
+  switch (type) {
+    case LIGHT_TYPE_RGBW:   return "RGBW";
+    case LIGHT_TYPE_RGBCCT: return "RGBCCT";
+    default:                return "RGB";
+  }
+}
+
+LightType lightTypeFromName(const char* name) {
+  if (strcmp(name, "RGBW") == 0)   return LIGHT_TYPE_RGBW;
+  if (strcmp(name, "RGBCCT") == 0) return LIGHT_TYPE_RGBCCT;
+  return LIGHT_TYPE_RGB;
+}
+
 void ConfigStore::begin() {
   load();
 }
@@ -117,7 +131,7 @@ void ConfigStore::toJson(JsonDocument& doc) const {
   for (uint8_t i = 0; i < lightCount; i++) {
     JsonObject light = arr.add<JsonObject>();
     light["name"] = lights[i].name;
-    light["type"] = (lights[i].type == LIGHT_TYPE_RGBW) ? "RGBW" : "RGB";
+    light["type"] = lightTypeName(lights[i].type);
     light["wledHost"] = lights[i].wledHost;
     light["wledPort"] = lights[i].wledPort;
     light["mac"] = lights[i].mac;
@@ -152,7 +166,7 @@ bool ConfigStore::fromJson(const JsonDocument& doc) {
     strlcpy(cfg.name, name, sizeof(cfg.name));
 
     const char* type = light["type"] | "RGB";
-    cfg.type = (strcmp(type, "RGBW") == 0) ? LIGHT_TYPE_RGBW : LIGHT_TYPE_RGB;
+    cfg.type = lightTypeFromName(type);
 
     const char* host = light["wledHost"] | "";
     strlcpy(cfg.wledHost, host, sizeof(cfg.wledHost));

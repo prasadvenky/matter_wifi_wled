@@ -81,6 +81,10 @@ void logBufferInit() {
   // Enable INFO level at runtime (compile-time gate handled by build flags).
   esp_log_level_set("*", ESP_LOG_INFO);
 
+  // esp_matter logs every attribute read and write. A fade does that for each
+  // brightness step, and printing it takes longer than the fade itself.
+  esp_log_level_set("esp_matter_attribute", ESP_LOG_WARN);
+
   esp_log_set_vprintf(logHook);
 }
 

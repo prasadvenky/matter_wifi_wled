@@ -2,7 +2,7 @@
  * Matter WiFi WLED Bridge - Configuration Storage
  *
  * Stores light definitions and WiFi credentials in NVS (Preferences).
- * Each light has: name, type (RGB/RGBW), and a WLED device host/port.
+ * Each light has: name, type (RGB/RGBW/RGBCCT), and a WLED device host/port.
  */
 
 #pragma once
@@ -16,9 +16,19 @@
 #endif
 
 enum LightType : uint8_t {
-  LIGHT_TYPE_RGB  = 3,
-  LIGHT_TYPE_RGBW = 4,
+  LIGHT_TYPE_RGB    = 3,
+  LIGHT_TYPE_RGBW   = 4,
+  LIGHT_TYPE_RGBCCT = 5,    // RGB plus separate warm and cool white LEDs
 };
+
+// Convert between LightType and the names used in the REST API and web UI
+const char* lightTypeName(LightType type);
+LightType lightTypeFromName(const char* name);
+
+// True if the light has at least one white channel
+inline bool lightHasWhite(LightType type) {
+  return type == LIGHT_TYPE_RGBW || type == LIGHT_TYPE_RGBCCT;
+}
 
 struct LightConfig {
   bool     active;
@@ -36,7 +46,7 @@ struct LightState {
   uint8_t  red;
   uint8_t  green;
   uint8_t  blue;
-  uint8_t  white;        // only used for RGBW
+  uint8_t  white;        // only used for RGBW and RGBCCT
   float    colorX;       // CIE 1931 x (0.0-1.0), last received from Matter
   float    colorY;       // CIE 1931 y (0.0-1.0), last received from Matter
 
@@ -51,6 +61,14 @@ struct LightState {
   uint8_t  startGreen;
   uint8_t  startBlue;
   uint8_t  startWhite;
+
+  // White temperature in Kelvin, only used for RGBCCT lights.
+  // 0 = the light is showing a color, so WLED's CCT setting is left alone.
+  uint16_t kelvin;
+
+  // True while WLED shows more than one plain color: an effect, or segments
+  // that differ. A color command ends that.
+  bool     effect;
 };
 
 class ConfigStore {

@@ -36,14 +36,30 @@ bool matterIsStarted();
 // Check if the device has been commissioned to a Matter fabric
 bool matterIsCommissioned();
 
+// Check if the device can be paired with its own code right now. Matter allows
+// this for 15 minutes after a start, as long as no controller is paired.
+bool matterPairingOpen();
+
 // Get the current state of a light (set by Matter commands)
 const LightState& matterGetLightState(uint8_t index);
 
-// Report a state change back to the Matter fabric (e.g. from web UI)
+// Report a light's actual state back to the Matter fabric (read from WLED, for
+// example after a change in the WLED app). Does not send anything to the light.
 void matterReportState(uint8_t index, const LightState& state);
 
 // Signal that light config has changed (requires restart)
 void matterReconfigure();
+
+// True if the light config was changed since the last start
+bool matterRestartNeeded();
+
+// The lights Matter is working with: the list as it was at the last start. All
+// indexes in this file refer to it, not to the list that is being edited.
+uint8_t matterGetLightCount();
+const LightConfig* matterGetLights();
+
+// Find a light of the edited list among them. Returns its index, or -1.
+int matterFindLight(const LightConfig& cfg);
 
 // Get the 11-digit manual pairing code for a light endpoint
 void matterGetPairingCode(char* out, size_t outLen);
