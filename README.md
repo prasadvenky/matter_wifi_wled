@@ -51,6 +51,8 @@ All targets except `esp32_4mb` require **8MB flash** minimum (the firmware is ~2
 
 ## Quick Start
 
+New to WLED? The [build guide](docs/build-guide.md) covers a complete lamp and the bridge, from parts to pairing.
+
 ### Browser Install (Easiest)
 
 The [web installer](https://netmindz.github.io/matter_wifi_wled/) of the original project flashes an ESP32 from Chrome or Edge via USB. It installs the original firmware, without the changes listed above. To get those, build from source.
