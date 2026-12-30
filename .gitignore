@@ -1,6 +1,9 @@
 # PlatformIO build artifacts
 .pio/
 
+# Generated from web/index.html
+include/web_page_gz.h
+
 # Generated idf_component.yml in src/
 src/idf_component.yml
 

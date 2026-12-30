@@ -15,7 +15,7 @@
  */
 
 #include "web_ui.h"
-#include "web_page.h"
+#include "web_page_gz.h"
 #include "log_buffer.h"
 #include "config_store.h"
 #include "usage_reporter.h"
@@ -23,6 +23,8 @@
 #include "wled_discovery.h"
 #include "matter_manager.h"
 
+#include <esp_app_format.h>
+#include <esp_ota_ops.h>
 #include <WiFi.h>
 #include <DNSServer.h>
 #include <esp_http_server.h>
@@ -135,7 +137,7 @@ static esp_err_t sendJson(httpd_req_t *req, const String& json) {
 
 // ---- Helper: send a short JSON error ----
 static esp_err_t sendJsonError(httpd_req_t *req, int status, const char* msg) {
-  httpd_resp_set_status(req, status == 400 ? "400 Bad Request" : "500 Internal Server Error");
+  httpd_resp_set_status(req, status == 400 ? "400 Bad Request" : status == 409 ? "409 Conflict" : "500 Internal Server Error");
   httpd_resp_set_type(req, "application/json");
   String body = "{\"error\":\"";
   body += msg;
@@ -168,7 +170,8 @@ static void saveWifiCreds(const String& ssid, const String& pass) {
 // GET / — Serve the main page
 static esp_err_t handleRoot(httpd_req_t *req) {
   httpd_resp_set_type(req, "text/html");
-  return httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
+  httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+  return httpd_resp_send(req, reinterpret_cast<const char*>(INDEX_HTML_GZ), sizeof(INDEX_HTML_GZ));
 }
 
 // The page shows the edited list. Lights that were added since the last start
@@ -187,6 +190,22 @@ static uint16_t configuredEndpointId(uint8_t index) {
 static const char* pairingState() {
   if (matterIsCommissioned()) return "paired";
   return matterPairingOpen() ? "open" : "closed";
+}
+
+static void addPairingInfo(JsonDocument& doc) {
+  char code[13];
+  matterGetPairingCode(code, sizeof(code));
+  doc["pairingCode"] = code;
+  doc["pairing"] = pairingState();
+
+  char qr[28];
+  matterGetQRPayload(qr, sizeof(qr));
+  doc["qrPayload"] = qr;
+
+  // Pairing one more app. Its code is only given to the browser that asked.
+  doc["addingApp"] = matterAddingApp();
+  doc["fabrics"] = matterGetFabricCount();
+  doc["maxFabrics"] = matterGetMaxFabrics();
 }
 
 // GET /api/status
@@ -211,14 +230,7 @@ static esp_err_t handleStatus(httpd_req_t *req) {
 
   // Include pairing info if Matter is set up
   if (matterIsStarted()) {
-    char code[13];
-    matterGetPairingCode(code, sizeof(code));
-    doc["pairingCode"] = code;
-    doc["pairing"] = pairingState();
-
-    char qr[28];
-    matterGetQRPayload(qr, sizeof(qr));
-    doc["qrPayload"] = qr;
+    addPairingInfo(doc);
   }
 
   String json;
@@ -348,6 +360,27 @@ static esp_err_t handleWifiPost(httpd_req_t *req) {
   return ESP_OK;
 }
 
+// POST /api/pairing/open - let one more app pair, returns a one-time code
+static esp_err_t handlePairingOpen(httpd_req_t *req) {
+  char code[13];
+  uint16_t seconds = 0;
+  const char *error = matterAddAppOpen(code, sizeof(code), seconds);
+  if (error) return sendJsonError(req, 409, error);
+
+  JsonDocument doc;
+  doc["code"] = code;
+  doc["seconds"] = seconds;
+  String json;
+  serializeJson(doc, json);
+  return sendJson(req, json);
+}
+
+// POST /api/pairing/close
+static esp_err_t handlePairingClose(httpd_req_t *req) {
+  matterAddAppClose();
+  return sendJson(req, "{\"ok\":true}");
+}
+
 // POST /api/matter-reset
 static esp_err_t handleMatterReset(httpd_req_t *req) {
   sendJson(req, "{\"ok\":true}");
@@ -408,6 +441,36 @@ static esp_err_t handleLogsClear(httpd_req_t *req) {
   return sendJson(req, "{\"ok\":true}");
 }
 
+// True if a request comes from a page of another website. Browsers send along
+// which site a request comes from, tools like curl do not.
+static bool isFromOtherSite(httpd_req_t *req) {
+  char origin[96] = {};
+  char host[80] = {};
+  esp_err_t err = httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin));
+  if (err == ESP_ERR_NOT_FOUND) return false;
+  if (err != ESP_OK || httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) return true;
+  return String("http://") + host != origin;
+}
+
+// Ends an upload that did not work. The old firmware keeps running.
+static esp_err_t failOta(httpd_req_t *req, const char* status, const char* msg, int unread = 0) {
+  ESP_LOGE("OTA", "%s", msg);
+  if (Update.isRunning()) Update.abort();
+  wledOutput.begin();
+
+  // The answer only gets through once everything was received
+  char buf[1024];
+  while (unread > 0) {
+    int ret = httpd_req_recv(req, buf, min(unread, (int)sizeof(buf)));
+    if (ret <= 0) break;
+    unread -= ret;
+  }
+
+  httpd_resp_set_status(req, status);
+  httpd_resp_send(req, msg, HTTPD_RESP_USE_STRLEN);
+  return ESP_FAIL;  // closes the connection
+}
+
 // POST /api/ota — multipart firmware upload
 static esp_err_t handleOta(httpd_req_t *req) {
   int contentLen = req->content_len;
@@ -416,8 +479,16 @@ static esp_err_t handleOta(httpd_req_t *req) {
     return httpd_resp_send(req, "No content", HTTPD_RESP_USE_STRLEN);
   }
 
+  if (isFromOtherSite(req)) {
+    return failOta(req, "403 Forbidden", "Uploads from other websites are not allowed", contentLen);
+  }
+
+  // Boards that were set up with an older version can have a single app partition
+  if (!esp_ota_get_next_update_partition(nullptr)) {
+    return failOta(req, "409 Conflict", "This board has no room for updates over WiFi. Use USB.", contentLen);
+  }
+
   ESP_LOGI("OTA", "OTA upload start (%d bytes)", contentLen);
-  wledOutput.stop();
 
   // Extract multipart boundary from Content-Type header
   char contentType[128] = {0};
@@ -441,10 +512,9 @@ static esp_err_t handleOta(httpd_req_t *req) {
   enum ParseState { SEEK_HEADER_END, WRITING, DONE };
   ParseState state = SEEK_HEADER_END;
 
+  wledOutput.stop();
   if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-    ESP_LOGE("OTA", "Update.begin failed: %s", Update.errorString());
-    httpd_resp_set_status(req, "500 Internal Server Error");
-    return httpd_resp_send(req, "Update.begin failed", HTTPD_RESP_USE_STRLEN);
+    return failOta(req, "500 Internal Server Error", Update.errorString(), contentLen);
   }
 
   // Accumulator for finding header end and boundary markers
@@ -454,26 +524,34 @@ static esp_err_t handleOta(httpd_req_t *req) {
   char buf[1024];
   int remaining = contentLen;
   bool updateOk = true;
+  bool isFirmware = true;
+  int timeouts = 0;
 
-  while (remaining > 0) {
+  while (remaining > 0 && updateOk) {
     int toRead = (remaining < (int)sizeof(buf)) ? remaining : (int)sizeof(buf);
     int ret = httpd_req_recv(req, buf, toRead);
     if (ret <= 0) {
-      if (ret == HTTPD_SOCK_ERR_TIMEOUT) continue;
+      if (ret == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 2) continue;
       ESP_LOGE("OTA", "Receive error: %d", ret);
       updateOk = false;
       break;
     }
     remaining -= ret;
+    timeouts = 0;
 
     if (state == SEEK_HEADER_END) {
       // Accumulate until we find the blank line after MIME headers (\r\n\r\n)
       accum.concat(buf, ret);
       int headerEnd = accum.indexOf("\r\n\r\n");
+      if (headerEnd < 0 && accum.length() > 4096) updateOk = false;  // not a file upload
       if (headerEnd >= 0) {
         // Everything after \r\n\r\n is firmware data
         int dataStart = headerEnd + 4;
         int dataLen = accum.length() - dataStart;
+        if (dataLen > 0 && (uint8_t)accum[dataStart] != ESP_IMAGE_HEADER_MAGIC) {
+          updateOk = isFirmware = false;
+          break;
+        }
         if (dataLen > 0) {
           // Check if the end boundary is within this chunk
           int endIdx = accum.indexOf(endBoundary, dataStart);
@@ -555,9 +633,9 @@ static esp_err_t handleOta(httpd_req_t *req) {
     delay(1000);
     ESP.restart();
   } else {
-    ESP_LOGE("OTA", "Update.end failed: %s", Update.errorString());
-    httpd_resp_set_status(req, "500 Internal Server Error");
-    httpd_resp_send(req, "OTA update failed", HTTPD_RESP_USE_STRLEN);
+    return failOta(req, "500 Internal Server Error",
+                   !isFirmware ? "This is not a firmware file for the bridge"
+                   : Update.hasError() ? Update.errorString() : "The upload was not complete", remaining);
   }
 
   return ESP_OK;
@@ -580,6 +658,8 @@ struct StatusSnapshot {
   bool     matterStarted;
   bool     matterCommissioned;
   bool     pairingOpen;
+  bool     addingApp;
+  uint8_t  fabrics;
   uint8_t  lightCount;
   bool     restartNeeded;
 };
@@ -622,14 +702,7 @@ static String buildStatusJson() {
   doc["restartNeeded"] = matterRestartNeeded();
 
   if (matterIsStarted()) {
-    char code[13];
-    matterGetPairingCode(code, sizeof(code));
-    doc["pairingCode"] = code;
-    doc["pairing"] = pairingState();
-
-    char qr[28];
-    matterGetQRPayload(qr, sizeof(qr));
-    doc["qrPayload"] = qr;
+    addPairingInfo(doc);
   }
 
   String json;
@@ -669,6 +742,8 @@ static StatusSnapshot takeStatusSnapshot() {
   s.matterStarted      = matterIsStarted();
   s.matterCommissioned = matterIsCommissioned();
   s.pairingOpen        = matterPairingOpen();
+  s.addingApp          = matterAddingApp();
+  s.fabrics            = matterGetFabricCount();
   s.lightCount         = configStore.getLightCount();
   s.restartNeeded      = matterRestartNeeded();
   return s;
@@ -680,6 +755,8 @@ static bool statusChanged(const StatusSnapshot& a, const StatusSnapshot& b) {
       || a.matterStarted != b.matterStarted
       || a.matterCommissioned != b.matterCommissioned
       || a.pairingOpen != b.pairingOpen
+      || a.addingApp != b.addingApp
+      || a.fabrics != b.fabrics
       || a.lightCount != b.lightCount
       || a.restartNeeded != b.restartNeeded;
 }
@@ -954,6 +1031,24 @@ static void setupRoutes() {
   };
   httpd_register_uri_handler(httpServer, &wifiPostUri);
 
+  // POST /api/pairing/open
+  static const httpd_uri_t pairingOpenUri = {
+    .uri       = "/api/pairing/open",
+    .method    = HTTP_POST,
+    .handler   = handlePairingOpen,
+    .user_ctx  = nullptr
+  };
+  httpd_register_uri_handler(httpServer, &pairingOpenUri);
+
+  // POST /api/pairing/close
+  static const httpd_uri_t pairingCloseUri = {
+    .uri       = "/api/pairing/close",
+    .method    = HTTP_POST,
+    .handler   = handlePairingClose,
+    .user_ctx  = nullptr
+  };
+  httpd_register_uri_handler(httpServer, &pairingCloseUri);
+
   // POST /api/matter-reset
   static const httpd_uri_t matterResetUri = {
     .uri       = "/api/matter-reset",
@@ -1088,7 +1183,7 @@ void webSetup() {
 
   // Configure and start the ESP-IDF HTTP server
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-  config.max_uri_handlers = 20;
+  config.max_uri_handlers = 24;
   config.stack_size = 8192;
   config.uri_match_fn = httpd_uri_match_wildcard;
   config.lru_purge_enable = true;

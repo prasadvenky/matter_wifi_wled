@@ -91,6 +91,13 @@ class TestBridgeStatus:
             assert qr.startswith("MT:")
             assert len(qr) == 22  # "MT:" and 11 bytes in base38
 
+    def test_status_has_fabric_count_when_running(self, bridge_status):
+        """The number of Matter networks matches the pairing state."""
+        if bridge_status.get("matter") == "Running":
+            assert 0 <= bridge_status["fabrics"] <= bridge_status["maxFabrics"]
+            assert (bridge_status["fabrics"] > 0) == (bridge_status["pairing"] == "paired")
+            assert isinstance(bridge_status["addingApp"], bool)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Bridge Configuration API
@@ -352,6 +359,31 @@ class TestWebUI:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Firmware upload, rejected cases (destructive tests)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.bridge
+@pytest.mark.destructive
+class TestFirmwareUpload:
+    """Uploads that must be refused. The installed firmware keeps running."""
+
+    def upload(self, bridge_url, data, **headers):
+        files = {"firmware": ("firmware.bin", data, "application/octet-stream")}
+        return requests.post(f"{bridge_url}/api/ota", files=files, headers=headers, timeout=30)
+
+    def test_other_website_is_refused(self, bridge_url):
+        assert self.upload(bridge_url, b"x" * 1000, Origin="http://example.com").status_code == 403
+
+    def test_wrong_file_is_refused(self, bridge_url):
+        """Not a firmware file: refused, and the bridge goes on working."""
+        r = self.upload(bridge_url, b"not a firmware file " * 1000, Origin=bridge_url)
+        assert r.status_code == 500
+        assert "not a firmware file" in r.text
+        status = requests.get(f"{bridge_url}/api/status", timeout=REQUEST_TIMEOUT).json()
+        assert status["matter"] == "Running" or status["lightCount"] == 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Configuration Modification (destructive tests)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -401,6 +433,38 @@ class TestConfigModification:
             assert status["restartNeeded"] is False
         finally:
             requests.post(f"{bridge_url}/api/config", json=original, timeout=REQUEST_TIMEOUT)
+
+    def test_add_app_opens_and_closes_pairing(self, bridge_url):
+        """One more app gets a new code each time, which only the caller sees."""
+        def status():
+            return requests.get(f"{bridge_url}/api/status", timeout=REQUEST_TIMEOUT).json()
+
+        before = status()
+        if before.get("pairing") != "paired" or before["addingApp"] or before["fabrics"] >= before["maxFabrics"]:
+            pytest.skip("Needs a paired bridge with room for another app")
+
+        try:
+            codes = []
+            for _ in range(2):
+                r = requests.post(f"{bridge_url}/api/pairing/open", timeout=REQUEST_TIMEOUT)
+                assert r.status_code == 200
+                assert "Access-Control-Allow-Origin" not in r.headers  # no other website may read it
+                assert 180 <= r.json()["seconds"] <= 900
+                codes.append(r.json()["code"])
+            assert all(len(code) == 11 and code.isdigit() for code in codes)
+            assert len({*codes, before["pairingCode"]}) == 3
+
+            during = status()
+            assert during["addingApp"] is True
+            assert during["pairing"] == "paired"
+            logs = requests.get(f"{bridge_url}/api/logs", timeout=REQUEST_TIMEOUT).text
+            assert not any(code in str(during) or code in logs for code in codes)
+        finally:
+            requests.post(f"{bridge_url}/api/pairing/close", timeout=REQUEST_TIMEOUT)
+
+        after = status()
+        assert after["addingApp"] is False
+        assert after["fabrics"] == before["fabrics"]
 
     def test_post_invalid_json_returns_400(self, bridge_url):
         r = requests.post(

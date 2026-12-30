@@ -63,6 +63,7 @@ void setup() {
   });
   ArduinoOTA.onError([](ota_error_t error) {
     ESP_LOGE("OTA", "OTA error: %u", error);
+    wledOutput.begin();  // the old firmware keeps running
   });
   ArduinoOTA.begin();
 

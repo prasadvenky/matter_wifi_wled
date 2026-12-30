@@ -24,6 +24,8 @@
 #include <esp_matter.h>
 #include <esp_matter_core.h>
 #include <app/server/Server.h>
+#include <crypto/CHIPCryptoPAL.h>
+#include <esp_random.h>
 #include <nvs.h>
 #include <nvs_flash.h>
 #include <esp_system.h>
@@ -264,6 +266,11 @@ static constexpr uint32_t LEVEL_SETTLE_MS = 300;
 
 static uint32_t mPasscode      = MATTER_DEFAULT_PASSCODE;
 static uint16_t mDiscriminator = MATTER_DEFAULT_DISCRIMINATOR;
+
+// Pairing with one more app: how long it stays open (Matter allows 3 to 15 minutes)
+static constexpr uint16_t ADD_APP_SECONDS = 300;
+static volatile bool mAddingApp = false;  // true if we opened the pairing window for it
+static volatile bool mReopening = false;  // true while a new code replaces an earlier one
 
 // Pending factory reset
 static volatile bool mFactoryResetPending = false;
@@ -781,10 +788,10 @@ static void buildQRPayload(char *out, size_t outLen) {
   snprintf(out, outLen, "MT:%s", encoded);
 }
 
-static void buildManualCode(char *out, size_t outLen) {
-  uint32_t chunk1 = (mDiscriminator >> 10) & 0x3;
-  uint32_t chunk2 = ((mDiscriminator & 0x300) << 6) | (mPasscode & 0x3FFF);
-  uint32_t chunk3 = (mPasscode >> 14) & 0x1FFF;
+static void buildManualCode(uint32_t passcode, uint16_t discriminator, char *out, size_t outLen) {
+  uint32_t chunk1 = (discriminator >> 10) & 0x3;
+  uint32_t chunk2 = ((discriminator & 0x300) << 6) | (passcode & 0x3FFF);
+  uint32_t chunk3 = (passcode >> 14) & 0x1FFF;
 
   char digits[11];
   snprintf(digits, sizeof(digits), "%01lu%05lu%04lu",
@@ -1066,7 +1073,7 @@ void matterStart() {
            (unsigned long)mPasscode, mDiscriminator);
 
   char manual[13];
-  buildManualCode(manual, sizeof(manual));
+  buildManualCode(mPasscode, mDiscriminator, manual, sizeof(manual));
   ESP_LOGI("Matter", "Pairing code: %s", manual);
 }
 
@@ -1081,6 +1088,14 @@ void matterLoop() {
   if (mFactoryResetPending) {
     mFactoryResetPending = false;
     doMatterFactoryReset();  // does not return — calls esp_restart()
+  }
+
+  // The window closes by itself: on a timeout, or when the new app has joined.
+  // Forget that it was ours, as the next one may be opened by another app.
+  if (mAddingApp && !matterAddingApp()) {
+    esp_matter::lock::status_t lockStatus = esp_matter::lock::chip_stack_lock(portMAX_DELAY);
+    if (!matterAddingApp()) mAddingApp = false;  // still closed, not just reopened
+    if (lockStatus == esp_matter::lock::SUCCESS) esp_matter::lock::chip_stack_unlock();
   }
 
   applyPending();
@@ -1099,6 +1114,89 @@ bool matterPairingOpen() {
   // uses a code of its own and not ours.
   return mStarted && !matterIsCommissioned() &&
          chip::Server::GetInstance().GetCommissioningWindowManager().IsCommissioningWindowOpen();
+}
+
+// A random passcode. Matter does not allow 0, eight equal digits and these two.
+static uint32_t randomPasscode() {
+  while (true) {
+    uint32_t code = esp_random() & 0x7FFFFFF;
+    if (code > 0 && code <= 99999998 && code % 11111111 != 0 && code != 12345678 && code != 87654321) return code;
+  }
+}
+
+const char* matterAddAppOpen(char* code, size_t codeLen, uint16_t& seconds) {
+  if (!mStarted) return "Matter is not running";
+  if (!matterIsCommissioned()) return "Nothing is paired yet, use the normal pairing code";
+
+  // Our own passcode is public and never changes, so another app gets a random
+  // one that is only good for this window. It must not appear in the logs, as
+  // any website can read those.
+  uint32_t passcode = randomPasscode();
+  uint16_t discriminator = esp_random() & 0xFFF;
+  uint8_t salt[chip::Crypto::kSpake2p_Max_PBKDF_Salt_Length];
+  esp_fill_random(salt, sizeof(salt));
+  constexpr uint32_t iterations = chip::Crypto::kSpake2p_Min_PBKDF_Iterations;
+  chip::Crypto::Spake2pVerifier verifier;
+  if (verifier.Generate(iterations, chip::ByteSpan(salt), passcode) != CHIP_NO_ERROR) return "Could not create a code";
+
+  esp_matter::lock::status_t lockStatus = esp_matter::lock::chip_stack_lock(portMAX_DELAY);
+  auto &server = chip::Server::GetInstance();
+  auto &window = server.GetCommissioningWindowManager();
+  const char *error = nullptr;
+  if (server.GetFabricTable().FabricCount() >= CHIP_CONFIG_MAX_FABRICS) {
+    error = "No room for another app";
+  } else if (window.IsCommissioningWindowOpen() && !mAddingApp) {
+    error = "Another app has already opened pairing";
+  } else if (!server.GetFailSafeContext().IsFailSafeFullyDisarmed()) {
+    error = "An app is being paired right now";  // do not get in its way
+  } else {
+    mReopening = mAddingApp;
+    window.CloseCommissioningWindow();  // ends an earlier code of ours
+    CHIP_ERROR err = window.OpenEnhancedCommissioningWindow(chip::System::Clock::Seconds32(ADD_APP_SECONDS), discriminator, verifier,
+                                                            iterations, chip::ByteSpan(salt), chip::kUndefinedFabricIndex,
+                                                            static_cast<chip::VendorId>(0xFFF1));
+    mAddingApp = err == CHIP_NO_ERROR;
+    if (mAddingApp) {
+      // No app opened this window, so report none (null instead of 0)
+      window.OnFabricRemoved(chip::kUndefinedFabricIndex);
+    } else {
+      ESP_LOGE("Matter", "Could not open pairing: %" CHIP_ERROR_FORMAT, err.Format());
+      error = "Pairing is busy, try again in a minute";
+    }
+    mReopening = false;
+  }
+  if (lockStatus == esp_matter::lock::SUCCESS) esp_matter::lock::chip_stack_unlock();
+  if (error) return error;
+
+  buildManualCode(passcode, discriminator, code, codeLen);
+  seconds = ADD_APP_SECONDS;
+  ESP_LOGI("Matter", "Pairing is open for another app for %u s (free stack %u)", ADD_APP_SECONDS,
+           (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  return nullptr;
+}
+
+void matterAddAppClose() {
+  if (!mStarted) return;
+  esp_matter::lock::status_t lockStatus = esp_matter::lock::chip_stack_lock(portMAX_DELAY);
+  if (matterAddingApp()) {
+    chip::Server::GetInstance().GetCommissioningWindowManager().CloseCommissioningWindow();
+    ESP_LOGI("Matter", "Pairing for another app closed");
+  }
+  mAddingApp = false;
+  if (lockStatus == esp_matter::lock::SUCCESS) esp_matter::lock::chip_stack_unlock();
+}
+
+bool matterAddingApp() {
+  return mStarted && mAddingApp &&
+         (mReopening || chip::Server::GetInstance().GetCommissioningWindowManager().IsCommissioningWindowOpen());
+}
+
+uint8_t matterGetFabricCount() {
+  return mStarted ? chip::Server::GetInstance().GetFabricTable().FabricCount() : 0;
+}
+
+uint8_t matterGetMaxFabrics() {
+  return CHIP_CONFIG_MAX_FABRICS;
 }
 
 const LightState& matterGetLightState(uint8_t index) {
@@ -1200,7 +1298,7 @@ uint16_t matterGetEndpointId(uint8_t index) {
 }
 
 void matterGetPairingCode(char* out, size_t outLen) {
-  buildManualCode(out, outLen);
+  buildManualCode(mPasscode, mDiscriminator, out, outLen);
 }
 
 void matterGetQRPayload(char* out, size_t outLen) {

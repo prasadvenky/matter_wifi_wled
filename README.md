@@ -46,9 +46,9 @@ Apple Home / Google Home / Alexa
 | `esp32s3` (default) | ESP32-S3-DevKitC-1 | 8MB | Tested, recommended |
 | `esp32s3_16mb` | ESP32-S3-DevKitC-1-N16R8 | 16MB | Tested |
 | `esp32` | ESP32 DevKit | 8MB | Experimental |
-| `esp32_4mb` | ESP32 DevKit | 4MB | Tested, updates over USB only |
+| `esp32_4mb` | ESP32 DevKit | 4MB | Tested |
 
-All targets except `esp32_4mb` require **8MB flash** minimum (the firmware is ~2MB, and 8MB allows OTA with two 3MB app partitions). Classic ESP32 builds and links successfully but is considered experimental — IRAM is at ~82% utilisation. ESP32-C3/C6 may work but have not been tested.
+All targets except `esp32_4mb` require **8MB flash** minimum (the firmware is ~2MB, and 8MB allows OTA with two 3MB app partitions). On 4MB, two copies only just fit. A board that was set up with an older `esp32_4mb` version has a single app partition: install once over USB (`pio run -e esp32_4mb -t upload`), after that OTA works. Pairing, WiFi and lights are kept. Classic ESP32 builds and links successfully but is considered experimental — IRAM is at ~82% utilisation. ESP32-C3/C6 may work but have not been tested.
 
 ## Quick Start
 
@@ -87,7 +87,7 @@ The device uses WiFi-only on-network commissioning. After connecting to your WiF
 - **Apple Home** — Add Accessory > scan QR code or enter manual code
 - **Alexa** — Devices > Add Device > Other > Matter > enter pairing code
 
-Pairing is open for 15 minutes after a start, as long as nothing is paired yet. The web page shows whether it is open. To use a second platform as well, turn on pairing mode for the bridge in the first one and use the code it shows.
+Pairing is open for 15 minutes after a start, as long as nothing is paired yet. The web page shows whether it is open. To use a second platform as well, choose **Settings > Add another app** on the web page. It opens pairing for 5 minutes and shows a new code each time. Turning on pairing mode for the bridge in the first platform works too.
 
 The bridge is not certified, so apps can warn about an uncertified accessory while pairing.
 
@@ -155,7 +155,7 @@ Changes to the light list take effect at the next restart. Until then the bridge
 | `src/main.cpp` | Entry point, setup/loop, ArduinoOTA |
 | `src/matter_manager.cpp` | Matter stack: bridge topology, endpoints, attribute callbacks |
 | `src/web_ui.cpp` | esp_http_server, REST API, SSE event stream, captive portal, WiFi management |
-| `include/web_page.h` | The web page: rooms, scenes, effects, timers and settings |
+| `web/index.html` | The web page: rooms, scenes, effects, timers and settings |
 | `tools/preview_ui.py` | Try the web page without a bridge: `python3 tools/preview_ui.py` |
 | `src/config_store.cpp` | NVS persistence for light configuration |
 | `src/wled_discovery.cpp` | mDNS discovery of WLED devices on the network |
@@ -167,6 +167,7 @@ Changes to the light list take effect at the next restart. Until then the bridge
 |--------|---------|
 | `setup_matter_component.py` | Pre-script: copies `idf_component.yml`, patches TypeTraits.h |
 | `generate_embed_files.py` | Post-script: generates `.S` cert embed files, patches TypeTraits.h |
+| `compress_web_page.py` | Pre-script: compresses `web/index.html` into `include/web_page_gz.h` |
 | `fix_nodelist.py` | Pre-script: fixes SCons `NodeList` flattening in dual-framework builds |
 
 ### Key Build Decisions
@@ -201,7 +202,7 @@ This erases Matter fabric data (`chip-config`, `chip-counters`, `chip-factory`, 
 | spiffs | 0x610000 | 256KB |
 | coredump | 0x650000 | 64KB |
 
-A 16MB variant is available in `partitions/matter_wled_16MB.csv` (used by the `esp32s3_16mb` environment) with the same app partitions plus a larger spiffs.
+The 4MB variant in `partitions/matter_wled_4MB.csv` has two app partitions of 1.94MB and no spiffs. A 16MB variant is available in `partitions/matter_wled_16MB.csv` (used by the `esp32s3_16mb` environment) with the same app partitions plus a larger spiffs.
 
 ## Test Credentials
 

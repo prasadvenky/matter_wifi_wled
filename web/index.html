@@ -1,30 +1,26 @@
-/*
- * Matter WiFi WLED Bridge - Web UI Page
- *
- * The single page served at "/". Everything is inline, because the page also has
- * to work in the setup network, where there is no internet access.
- *
- * Two kinds of requests are made:
- * - to the bridge (/api/...): list of lights, status, pairing, WiFi, firmware
- * - straight to the lamps (http://<lamp>/json/...): on/off, brightness, colors,
- *   effects, presets and the sleep timer. WLED allows this from any page. The
- *   bridge reads the lamps every few seconds, so Matter apps follow along.
- *
- * Favorites and room photos are kept in the browser, scenes made with "New scene"
- * are saved as presets on the lamps, and rooms are part of the bridge's config.
- *
- * To work on this page without a bridge: python3 tools/preview_ui.py
- *
- * Many of the icons are, or are based on, Google's Material Icons, licensed under
- * the Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Some were
- * changed or redrawn. The room and scene pictures were drawn for this project.
- */
+<!DOCTYPE html>
+<!--
+  Matter WiFi WLED Bridge - Web UI Page
 
-#pragma once
+  The single page served at "/". The build compresses it into the firmware.
+  Everything is inline, because the page also has to work in the setup network,
+  where there is no internet access.
 
-#include <Arduino.h>
+  Two kinds of requests are made:
+  - to the bridge (/api/...): list of lights, status, pairing, WiFi, firmware
+  - straight to the lamps (http://<lamp>/json/...): on/off, brightness, colors,
+    effects, presets and the sleep timer. WLED allows this from any page. The
+    bridge reads the lamps every few seconds, so Matter apps follow along.
 
-static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+  Favorites and room photos are kept in the browser, scenes made with "New scene"
+  are saved as presets on the lamps, and rooms are part of the bridge's config.
+
+  To work on this page without a bridge: python3 tools/preview_ui.py
+
+  Many of the icons are, or are based on, Google's Material Icons, licensed under
+  the Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Some were
+  changed or redrawn. The room and scene pictures were drawn for this project.
+-->
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -346,7 +342,25 @@ dialog .chips { margin:0 0 8px; }
           <p>Pairing is closed. Restart the bridge to open it for 15 minutes. Your lamps stay as they are.</p>
           <button class="btn" data-do="restart">Restart</button>
         </div>
-        <p id="pairingDone">Paired. To use a second app as well, turn on pairing mode for this bridge in the app you already use. That app then shows a new code for the second one.</p>
+        <div id="pairingDone">
+          <p>Paired. <span id="fabricCount"></span></p>
+          <div id="addAppIdle">
+            <p>You can use a second app as well, for example Alexa next to Apple Home. This opens pairing for a few minutes and shows a new code each time.</p>
+            <button class="btn main" data-do="addApp">Add another app</button>
+          </div>
+          <div id="addAppOpen" hidden>
+            <div id="addAppCodeBox">
+              <p>Add a Matter device in the second app and enter this code. Anyone on your WiFi who has it can control your lights.</p>
+              <div class="code" id="addAppCode"></div>
+              <p id="addAppTime"></p>
+            </div>
+            <p id="addAppElsewhere">Pairing is open. The code is on the page that opened it. A new code ends the old one.</p>
+            <div class="row" style="margin-top:12px">
+              <button class="btn" data-do="addApp">New code</button>
+              <button class="btn" data-do="addAppStop">Stop pairing</button>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="box">
         <h3>Firmware update</h3>
@@ -1311,9 +1325,56 @@ async function loadConfig() {
   route();
 }
 
+// ── Pairing one more app ────────────────────────────────────────────────────
+// The bridge gives the code only to the page that asked for it
+// { code, until, fabrics, seen }, seen: the bridge has reported that pairing is open
+let addApp = null;
+let addAppTimer;
+function showAddApp(open) {
+  const left = addApp ? Math.max(0, Math.round((addApp.until - Date.now()) / 1000)) : 0;
+  $('#addAppIdle').hidden = open;
+  $('#addAppOpen').hidden = !open;
+  $('#addAppCodeBox').hidden = !left;
+  $('#addAppElsewhere').hidden = !!left;
+  $('#addAppCode').textContent = left ? addApp.code.replace(/^(\d{4})(\d{3})(\d{4})$/, '$1-$2-$3') : '';
+  $('#addAppTime').textContent = `Open for ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} more.`;
+}
+async function openAddApp() {
+  const fabrics = bridgeStatus.fabrics;
+  addApp = null;  // an earlier code ends now
+  try {
+    const r = await post('/api/pairing/open');
+    addApp = { code: r.code, until: Date.now() + r.seconds * 1000, fabrics, seen: !!bridgeStatus.addingApp };
+    clearInterval(addAppTimer);
+    addAppTimer = setInterval(() => {
+      if (addApp && Date.now() > addApp.until) addApp = null;
+      if (!addApp) clearInterval(addAppTimer);
+      showAddApp(!!addApp || !!bridgeStatus.addingApp);
+    }, 1000);
+    showAddApp(true);
+  } catch (e) {
+    toast(e.message === 'HTTP 409' ? 'Pairing cannot be opened right now. Another app may be using it.' : 'The bridge did not answer.');
+  }
+}
+async function stopAddApp() {
+  try { await post('/api/pairing/close'); addApp = null; showAddApp(false); } catch (e) { toast('The bridge did not answer.'); }
+}
+function applyAddApp(s) {
+  $('#fabricCount').textContent = s.maxFabrics ? `The bridge is in ${s.fabrics} of ${s.maxFabrics} possible Matter networks. An app can use more than one.` : '';
+  $('#addAppIdle .btn').disabled = s.fabrics >= s.maxFabrics;
+  if (addApp && s.addingApp) addApp.seen = true;
+  if (addApp && addApp.seen && !s.addingApp) {
+    toast(s.fabrics > addApp.fabrics ? 'The second app is connected.' : 'Pairing is closed. No app was added.');
+    addApp = null;
+  }
+  showAddApp(!!s.addingApp || !!addApp);
+}
+
 // ── Bridge status ───────────────────────────────────────────────────────────
+let bridgeStatus = {};
 function applyStatus(s) {
   const wasAp = apMode;
+  bridgeStatus = s;
   apMode = !!s.apMode;
   $('#wifiStatus').textContent = apMode ? 'Setup mode' : s.wifi || 'Unknown';
   $('#ipStatus').textContent = s.ip || '–';
@@ -1327,6 +1388,7 @@ function applyStatus(s) {
     $('#pairingClosed').hidden = s.pairing !== 'closed';
     $('#pairingDone').hidden = s.pairing !== 'paired';
     $('#pairingCode').textContent = s.pairingCode;
+    applyAddApp(s);
     $('#qrLink').innerHTML = s.qrPayload ? `<a href="https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(s.qrPayload)}" target="_blank" rel="noopener">Show as QR code</a>` : '';
   }
 }
@@ -1398,6 +1460,8 @@ const actions = {
   newScene,
   sleep: () => openSleep(room()),
   restart: () => bridgeCommand('Restart the bridge?', 'Your lamps stay as they are.', 'Restart', '/api/restart', 'The bridge is restarting.'),
+  addApp: openAddApp,
+  addAppStop: stopAddApp,
   matterReset: () => bridgeCommand('Reset Matter?', 'This removes the bridge from Apple Home, Google Home and Alexa. You have to pair it again. WiFi and lights are kept.',
     'Reset Matter', '/api/matter-reset', 'Matter is reset. The bridge is restarting.', true),
   factoryReset: () => bridgeCommand('Erase everything?', 'This erases WiFi, Matter pairing and your list of lights. It cannot be undone.',
@@ -1559,4 +1623,3 @@ document.addEventListener('input', e => {
 </script>
 </body>
 </html>
-)rawliteral";

@@ -40,6 +40,20 @@ bool matterIsCommissioned();
 // this for 15 minutes after a start, as long as no controller is paired.
 bool matterPairingOpen();
 
+// Let one more app pair, next to those that are paired already. Opens pairing
+// for a few minutes with a new random code, which ends an earlier one. Returns
+// nullptr if it worked, otherwise the reason why not.
+const char* matterAddAppOpen(char* code, size_t codeLen, uint16_t& seconds);
+void matterAddAppClose();
+
+// True while pairing is open because of matterAddAppOpen()
+bool matterAddingApp();
+
+// Number of Matter networks (fabrics) the bridge has joined, and how many fit.
+// An app can use more than one.
+uint8_t matterGetFabricCount();
+uint8_t matterGetMaxFabrics();
+
 // Get the current state of a light (set by Matter commands)
 const LightState& matterGetLightState(uint8_t index);
 

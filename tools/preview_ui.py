@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Try the web UI without a bridge.
 
-Serves the page from include/web_page.h together with a simulated bridge and
+Serves web/index.html together with a simulated bridge and
 simulated WLED lamps, all on this computer. Reload the browser after a change.
 
   python3 tools/preview_ui.py                    # http://localhost:8700
@@ -13,13 +13,14 @@ A lamp added with --lamp is the real one: what you tap on the page happens.
 import argparse
 import copy
 import json
+import random
 import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PAGE = Path(__file__).resolve().parent.parent / "include" / "web_page.h"
+PAGE = Path(__file__).resolve().parent.parent / "web" / "index.html"
 
 # A few of WLED's effects and palettes, with the numbers they have in WLED
 EFFECTS = {
@@ -166,11 +167,16 @@ def main():
         for i, (room, name, leds, kind, parts) in enumerate(LAMPS[: 16 - len(lights)]):
             Lamp(name, leds, kind, parts).serve(args.port + 1 + i)
             lights.append({"name": name, "type": kind, "wledHost": "127.0.0.1", "wledPort": args.port + 1 + i, "mac": "", "room": room})
-    bridge = {"lights": lights, "restart": False}
+    # "until" is when a second Matter app joins, once pairing for it was opened
+    bridge = {"lights": lights, "restart": False, "fabrics": 2, "until": 0}
 
     def status():
+        if bridge["until"] and time.time() > bridge["until"]:
+            bridge["until"] = 0
+            bridge["fabrics"] += 1
         return {"wifi": "Preview", "ip": "127.0.0.1", "apMode": False, "matter": "Running", "lightCount": len(bridge["lights"]),
-                "restartNeeded": bridge["restart"], "pairingCode": "34970112332", "pairing": "closed", "qrPayload": "MT:PREVIEW"}
+                "restartNeeded": bridge["restart"], "pairingCode": "34970112332", "pairing": "paired", "qrPayload": "MT:PREVIEW",
+                "addingApp": bridge["until"] > 0, "fabrics": bridge["fabrics"], "maxFabrics": 5}
 
     def states():
         return {"lights": [{"on": True, "bri": 176, "epId": i + 2, "r": 120, "g": 60, "b": 0, "w": 0} for i in range(len(bridge["lights"]))]}
@@ -178,8 +184,7 @@ def main():
     class BridgeHandler(Handler):
         def do_GET(self):
             if self.path == "/":
-                source = PAGE.read_text(encoding="utf-8")
-                self.reply(source.split('R"rawliteral(')[1].split(')rawliteral"')[0], "text/html")
+                self.reply(PAGE.read_text(encoding="utf-8"), "text/html")
             elif self.path == "/api/config":
                 self.reply({"lights": bridge["lights"]})
             elif self.path == "/api/status":
@@ -224,6 +229,13 @@ def main():
                 bridge["lights"] = body["lights"]
             elif self.path == "/api/restart":
                 bridge["restart"] = False
+            elif self.path == "/api/pairing/open":
+                if bridge["fabrics"] >= 5:
+                    return self.reply({"error": "No room for another app"}, status=409)
+                bridge["until"] = time.time() + 20
+                return self.reply({"code": f"{random.randrange(10 ** 11):011}", "seconds": 300})
+            elif self.path == "/api/pairing/close":
+                bridge["until"] = 0
             self.reply({"ok": True})
 
     print(f"Preview: http://localhost:{args.port}  (Ctrl+C to stop)", flush=True)

@@ -1,9 +1,10 @@
 # Name,   Type, SubType, Offset,  Size,    Flags
-# Partition table for classic ESP32 with 4MB Flash — single app, no OTA
-# App partition: ~3.375MB (no OTA support; USB flashing only)
+# Partition table for classic ESP32 with 4MB Flash
+# App partitions: 1.94MB each (OTA capable), which the firmware nearly fills
 # NVS: 20KB for config + Matter KVS
-# Filesystem: 384KB
+# No filesystem, the firmware does not use one
 nvs,      data, nvs,     0x9000,  0x5000,
-app0,     app,  factory, 0x10000, 0x360000,
-spiffs,   data, spiffs,  0x370000,0x80000,
+otadata,  data, ota,     0xE000,  0x2000,
+app0,     app,  ota_0,   0x10000, 0x1F0000,
+app1,     app,  ota_1,   0x200000,0x1F0000,
 coredump, data, coredump,0x3F0000,0x10000,
