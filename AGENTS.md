@@ -119,9 +119,12 @@ src/
 include/
   matter_manager.h      # Public API: matterSetup(), matterLoop(), etc.
   web_ui.h              # Public API: webSetup(), webLoop(), etc.
+  web_page.h            # The web page itself (HTML, CSS and JavaScript in one string)
   wled_output.h         # WledOutput class
   wled_discovery.h      # wledDiscoveryInit(), wledDiscover()
   config_store.h        # ConfigStore class, LightConfig/LightState structs
+tools/
+  preview_ui.py         # Shows the web page with a simulated bridge and lamps, no hardware needed
 platformio.ini          # Build configuration (3 environments)
 idf_component.yml       # ESP-IDF Component Manager manifest (esp_matter)
 ```
@@ -207,6 +210,8 @@ Project-local headers use `"quotes"`, everything else uses `<angle brackets>`.
 - `millis()` for non-blocking timing; avoid `delay()` except during init
 - `Preferences` API for application-level NVS storage
 - `PROGMEM` for large static HTML strings (served via `esp_http_server`)
+- The web page must stay self-contained (no external fonts, scripts or images), because it also
+  runs in the setup network. Escape every name with `esc()` before it goes into HTML
 
 ### ESP-IDF Patterns
 - Direct NVS API (`nvs_open`/`nvs_close`) for Matter/CHIP namespaces

@@ -80,6 +80,9 @@ void ConfigStore::save() {
 
     snprintf(key, sizeof(key), "l%d_mac", i);
     prefs.putString(key, lights[i].mac);
+
+    snprintf(key, sizeof(key), "l%d_room", i);
+    prefs.putString(key, lights[i].room);
   }
 
   prefs.end();
@@ -118,6 +121,10 @@ void ConfigStore::load() {
     String mac = prefs.getString(key, "");
     strlcpy(lights[i].mac, mac.c_str(), sizeof(lights[i].mac));
 
+    snprintf(key, sizeof(key), "l%d_room", i);
+    String room = prefs.getString(key, "");
+    strlcpy(lights[i].room, room.c_str(), sizeof(lights[i].room));
+
     lights[i].active = true;
   }
 
@@ -135,10 +142,20 @@ void ConfigStore::toJson(JsonDocument& doc) const {
     light["wledHost"] = lights[i].wledHost;
     light["wledPort"] = lights[i].wledPort;
     light["mac"] = lights[i].mac;
+    light["room"] = lights[i].room;
   }
 }
 
-bool ConfigStore::fromJson(const JsonDocument& doc) {
+// Compares everything except the room
+static bool sameLight(const LightConfig& a, const LightConfig& b) {
+  return a.active == b.active && a.type == b.type && a.wledPort == b.wledPort &&
+         strcmp(a.name, b.name) == 0 && strcmp(a.wledHost, b.wledHost) == 0 &&
+         strcmp(a.mac, b.mac) == 0;
+}
+
+bool ConfigStore::fromJson(const JsonDocument& doc, bool& lightsChanged) {
+  lightsChanged = false;
+
   // ArduinoJson v7: check for lights array
   JsonArrayConst arr = doc["lights"].as<JsonArrayConst>();
   if (arr.isNull()) {
@@ -159,7 +176,7 @@ bool ConfigStore::fromJson(const JsonDocument& doc) {
   for (JsonObjectConst light : arr) {
     if (count >= MAX_LIGHTS) break;
 
-    LightConfig& cfg = lights[count];
+    LightConfig cfg = {};
     cfg.active = true;
 
     const char* name = light["name"] | "Light";
@@ -176,8 +193,14 @@ bool ConfigStore::fromJson(const JsonDocument& doc) {
     const char* mac = light["mac"] | "";
     strlcpy(cfg.mac, mac, sizeof(cfg.mac));
 
+    const char* room = light["room"] | "";
+    strlcpy(cfg.room, room, sizeof(cfg.room));
+
+    if (count >= lightCount || !sameLight(cfg, lights[count])) lightsChanged = true;
+    lights[count] = cfg;
     count++;
   }
+  if (count != lightCount) lightsChanged = true;
 
   // Clear remaining slots
   for (uint8_t i = count; i < lightCount; i++) {

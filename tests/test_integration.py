@@ -135,6 +135,11 @@ class TestBridgeConfig:
         for i, light in enumerate(bridge_config["lights"]):
             assert "mac" in light, f"Light {i} missing 'mac' field"
 
+    def test_light_has_room_field(self, bridge_config):
+        """Each light should have a room field (empty = shown on its own card)."""
+        for i, light in enumerate(bridge_config["lights"]):
+            assert "room" in light, f"Light {i} missing 'room' field"
+
     def test_light_names_are_nonempty(self, bridge_config):
         for i, light in enumerate(bridge_config["lights"]):
             assert len(light["name"]) > 0, f"Light {i} has empty name"
@@ -378,6 +383,24 @@ class TestConfigModification:
             assert readback["lights"][i]["type"] == original["lights"][i]["type"]
             assert readback["lights"][i]["wledHost"] == original["lights"][i]["wledHost"]
             assert readback["lights"][i]["wledPort"] == original["lights"][i]["wledPort"]
+            assert readback["lights"][i]["room"] == original["lights"][i]["room"]
+
+    def test_room_change_needs_no_restart(self, bridge_url):
+        """Rooms only exist in the web UI, so Matter does not have to restart."""
+        original = requests.get(f"{bridge_url}/api/config", timeout=REQUEST_TIMEOUT).json()
+        status = requests.get(f"{bridge_url}/api/status", timeout=REQUEST_TIMEOUT).json()
+        if not original["lights"] or status["restartNeeded"]:
+            pytest.skip("Needs a configured light and no pending restart")
+
+        changed = {"lights": [dict(light, room="Test room") for light in original["lights"]]}
+        try:
+            requests.post(f"{bridge_url}/api/config", json=changed, timeout=REQUEST_TIMEOUT)
+            readback = requests.get(f"{bridge_url}/api/config", timeout=REQUEST_TIMEOUT).json()
+            assert all(light["room"] == "Test room" for light in readback["lights"])
+            status = requests.get(f"{bridge_url}/api/status", timeout=REQUEST_TIMEOUT).json()
+            assert status["restartNeeded"] is False
+        finally:
+            requests.post(f"{bridge_url}/api/config", json=original, timeout=REQUEST_TIMEOUT)
 
     def test_post_invalid_json_returns_400(self, bridge_url):
         r = requests.post(

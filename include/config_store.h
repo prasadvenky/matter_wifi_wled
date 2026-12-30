@@ -2,7 +2,8 @@
  * Matter WiFi WLED Bridge - Configuration Storage
  *
  * Stores light definitions and WiFi credentials in NVS (Preferences).
- * Each light has: name, type (RGB/RGBW/RGBCCT), and a WLED device host/port.
+ * Each light has: name, type (RGB/RGBW/RGBCCT), a WLED device host/port, and
+ * optionally the room it is in.
  */
 
 #pragma once
@@ -37,6 +38,7 @@ struct LightConfig {
   char     wledHost[64];    // IP address or hostname of WLED device
   uint16_t wledPort;        // HTTP port (default 80)
   char     mac[18];         // MAC address of WLED device (e.g. "AA:BB:CC:DD:EE:FF")
+  char     room[32];        // room the web UI shows the light in (empty = its own card)
 };
 
 // Current state of a light (set by Matter, read by WLED output)
@@ -98,8 +100,10 @@ public:
   // Export config as JSON (for web UI)
   void toJson(JsonDocument& doc) const;
 
-  // Import config from JSON (from web UI)
-  bool fromJson(const JsonDocument& doc);
+  // Import config from JSON (from web UI). lightsChanged is set to false if the
+  // lights are still the same ones and at most their rooms changed, which
+  // Matter does not need to know about.
+  bool fromJson(const JsonDocument& doc, bool& lightsChanged);
 
   // Reset to factory defaults (clears all lights and WiFi config)
   void factoryReset();

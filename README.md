@@ -36,6 +36,7 @@ Apple Home / Google Home / Alexa
 - **Web configuration UI** — captive portal for WiFi setup, device management, live updates via SSE
 - **WiFi-only commissioning** — no Bluetooth/BLE required
 - **OTA updates** — update firmware over the network via ArduinoOTA or web UI
+- **Light control in the browser** — rooms, scenes, effects, colors and sleep timers. The page talks to the lamps directly, so the phone or computer has to be on the same network
 - **Factory reset** — Matter-only reset preserves WiFi credentials
 
 ## Hardware
@@ -154,6 +155,8 @@ Changes to the light list take effect at the next restart. Until then the bridge
 | `src/main.cpp` | Entry point, setup/loop, ArduinoOTA |
 | `src/matter_manager.cpp` | Matter stack: bridge topology, endpoints, attribute callbacks |
 | `src/web_ui.cpp` | esp_http_server, REST API, SSE event stream, captive portal, WiFi management |
+| `include/web_page.h` | The web page: rooms, scenes, effects, timers and settings |
+| `tools/preview_ui.py` | Try the web page without a bridge: `python3 tools/preview_ui.py` |
 | `src/config_store.cpp` | NVS persistence for light configuration |
 | `src/wled_discovery.cpp` | mDNS discovery of WLED devices on the network |
 | `src/wled_output.cpp` | HTTP POST to WLED `/json/state` API |
@@ -227,6 +230,8 @@ See [AGENTS.md](AGENTS.md#tests) for full test documentation.
 ## Based On
 
 This project is based on the [Matter over WiFi usermod](https://github.com/netmindz/WLED-MM/tree/matter-over-wifi/usermods/matter_over_wifi/) for WLED-MM, extracted into a standalone bridge firmware. See [research.md](research.md) for detailed technical notes on the implementation.
+
+Many icons on the web page are, or are based on, Google's [Material Icons](https://github.com/google/material-design-icons), licensed under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). Some were changed or redrawn. The pictures of rooms and scenes were drawn for this project.
 
 ## License
 
